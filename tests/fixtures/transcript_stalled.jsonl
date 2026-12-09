@@ -1,0 +1,4 @@
+{"type":"user","message":{"role":"user","content":"Summarise the plan."},"timestamp":"2026-12-09T15:20:01.120Z"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Here is the summary."}]},"timestamp":"2026-12-09T15:20:09.554Z"}
+{"type":"user","message":{"role":"user","content":"Now do the next step."},"timestamp":"2026-12-09T15:24:37.310Z"}
+{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","apiErrorStatus":429,"quotaLimits":{"status":"rejected","resetsAt":1796836200,"rateLimitType":"five_hour","overageDisabledReason":"org_level_disabled","isUsingOverage":false},"message":{"content":[{"type":"text","text":"You've hit your 5-hour limit · resets 6:10pm (Europe/Madrid)"}]},"timestamp":"2026-12-09T15:24:38.799Z"}

@@ -214,6 +214,17 @@ class PickedTests(unittest.TestCase):
             self.assertFalse(picker.picked(args, 0), args)
 
 
+class SwitchingLineTests(unittest.TestCase):
+    def test_use_and_lock_say_which_account_they_switch_to(self):
+        self.assertEqual(picker.switching_line(["use", "pers"]), "switching to pers…")
+        self.assertEqual(picker.switching_line(["lock", "kz"]), "switching to kz…")
+
+    def test_other_commands_have_no_such_line(self):
+        for args in (["unlock"], ["pause", "kz"], ["resume", "kz"], ["order", "kz", "pers"],
+                     ["rename", "kz", "work"], ["add", "jo"], [], ["use"]):
+            self.assertIsNone(picker.switching_line(args), args)
+
+
 class FitTests(unittest.TestCase):
     def test_a_line_is_cut_to_one_less_than_the_window_never_wrapped(self):
         self.assertEqual(picker.fit("abcdefghij", 6), "abcde")
@@ -396,6 +407,52 @@ class ExecuteTests(StoreTestCase):
             m = fresh
         self.assertEqual(m.names, ["work", "kz"])
         self.assertEqual(m.cursor, 0)                      # the cursor stayed on the account it was on
+
+
+class FakeScreen:
+    """Just enough of a curses window for `_session`: keys to hand out, and every screen shown."""
+
+    def __init__(self, keys):
+        self.keys = list(keys)
+        self.lines = {}
+        self.shown = []
+
+    def keypad(self, flag):
+        pass
+
+    def erase(self):
+        self.lines = {}
+
+    def getmaxyx(self):
+        return 24, 100
+
+    def addstr(self, row, column, text):
+        self.lines[row] = text
+
+    def refresh(self):
+        self.shown.append([self.lines[row] for row in sorted(self.lines)])
+
+    def getch(self):
+        return self.keys.pop(0) if self.keys else ord("q")
+
+
+class SessionTests(StoreTestCase):
+    def test_the_screen_says_switching_before_use_runs_and_not_before_other_commands(self):
+        screen = FakeScreen([32, 10])                  # Space (pause kz), then Enter (use kz)
+        seen = []
+
+        def runner(argv, out, err):
+            seen.append((list(argv), screen.shown[-1]))
+            out.write("paused kz\n" if argv[0] == "pause" else "now on kz\n")
+            return 0
+
+        with mock.patch.object(picker.curses, "napms"):
+            self.assertEqual(picker._session(screen, self.p, self.kc, runner, lambda: NOW), 0)
+        (pause, pause_screen), (use, use_screen) = seen
+        self.assertEqual((pause, use), (["pause", "kz"], ["use", "kz"]))
+        self.assertFalse(any("switching to" in line for line in pause_screen))
+        self.assertIn("switching to kz…", use_screen)
+        self.assertIn("now on kz", screen.shown[-1])
 
 
 if __name__ == "__main__":

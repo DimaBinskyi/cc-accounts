@@ -1107,6 +1107,43 @@ class AdoptionTests(WatcherTestCase):
         self.assertEqual(st.last_switch, {"at": NOW, "from": "kz", "to": "new", "reason": "hand-login"})
         self.assertEqual(self.cmux.notes(), ["New account new added last"])
 
+    def test_adoption_keeps_its_books_through_the_code_acct_use_shares(self):
+        self.kc.items[LIVE] = {"claudeAiOauth": login(PERS, "pers")}
+        self.write_claude_json({"oauthAccount": PERS_ID})
+        with mock.patch.object(swap, "record_hand_login", wraps=swap.record_hand_login) as record:
+            self.tick(NOW)
+        self.assertEqual(record.call_count, 1)
+        self.assertEqual(record.call_args[0][3:], ("pers", "kz", NOW))
+
+    def test_a_hand_login_releases_a_lock_held_on_another_account(self):
+        self.edit_settings(lambda s: setattr(s, "lock", "kz"))
+        self.kc.items[LIVE] = {"claudeAiOauth": login(PERS, "pers")}
+        self.write_claude_json({"oauthAccount": PERS_ID})
+        lines = self.tick(NOW)
+        self.assertEqual((self.settings().lock, self.state().active), (None, "pers"))
+        self.assertIn("lock on kz released: pers was signed in by hand", lines)
+        self.assertEqual(self.cmux.notes(), ["Lock on kz released: you signed in to pers"])
+        self.tick(NOW + 60)
+        self.assertEqual(self.cmux.notes(), ["Lock on kz released: you signed in to pers"])
+        self.assertNotIn("🔒", self.p.bar_conf.read_text(encoding="utf-8"))
+
+    def test_a_hand_login_to_a_new_account_releases_the_lock_too(self):
+        self.edit_settings(lambda s: setattr(s, "lock", "kz"))
+        self.kc.items[LIVE] = {"claudeAiOauth": login(NEW, "new")}
+        self.write_claude_json({"oauthAccount": NEW_ID})
+        self.tick(NOW)
+        self.assertIsNone(self.settings().lock)
+        self.assertEqual(self.cmux.notes(), ["New account new added last",
+                                             "Lock on kz released: you signed in to new"])
+
+    def test_a_hand_login_to_the_locked_account_keeps_the_lock(self):
+        self.edit_settings(lambda s: setattr(s, "lock", "pers"))
+        self.kc.items[LIVE] = {"claudeAiOauth": login(PERS, "pers")}
+        self.write_claude_json({"oauthAccount": PERS_ID})
+        self.tick(NOW)
+        self.assertEqual((self.settings().lock, self.state().active), ("pers", "pers"))
+        self.assertEqual(self.cmux.notes(), [])
+
     def test_keychain_error_from_adoption_skips_the_rest_and_saves_what_changed(self):
         self.write_acct("kz@example.com", 96, RESET, 20, WEEK)       # would move early
         self.add_stalled("s1")

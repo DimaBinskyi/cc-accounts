@@ -674,7 +674,8 @@ class RefusalTests(SwapTestCase):
         before = self.snapshot()
         error = self.failed_switch()
         self.assertFalse(error.retry)
-        self.assertIn("adopt", str(error))
+        self.assertEqual(str(error), 'the signed-in login belongs to an account this tool does not know; '
+                                     'try "acct use" again in a moment')
         self.assertUnchanged(before)
         self.assertNoKeychainWrites()
 

@@ -3,9 +3,10 @@ accounts; the arrow keys move, Enter switches to the marked account, and a few k
 
 Everything that can be decided is decided without curses: `PickerModel` (what each key means, as the
 `acct` arguments to run), `load_model` (the rows come from the same `cli.status_view` as `acct status`),
-and the small helpers `screen_lines`, `result_line`, `cursor_after`, `key_name`, `edit_line`, `picked`
-and `fit`. The curses loop (`run`) only reads keys, draws those lines and hands the commands to
-`cli.main`, so the picker has no second implementation of anything. It never exits with a traceback.
+and the small helpers `screen_lines`, `result_line`, `switching_line`, `cursor_after`, `key_name`,
+`edit_line`, `picked` and `fit`. The curses loop (`run`) only reads keys, draws those lines and hands the
+commands to `cli.main`, so the picker has no second implementation of anything. It never exits with a
+traceback.
 
 Nothing here prints a token: the screen shows `status` lines and one-line command results.
 """
@@ -138,6 +139,14 @@ def cursor_after(names_before: Sequence[str], cursor: int, names_after: Sequence
     return min(max(cursor, 0), len(names_after) - 1)
 
 
+def switching_line(args: Sequence[str]) -> Optional[str]:
+    """What the result line says while `use` or `lock` runs (a swap takes a few seconds): `switching to
+    <name>…`. None for every other command."""
+    if len(args) == 2 and args[0] in ("use", "lock"):
+        return "switching to %s…" % args[1]
+    return None
+
+
 def picked(args: Sequence[str], code: int) -> bool:
     """True when the person has chosen an account and is done: `use` worked. The picker then closes."""
     return list(args[:1]) == ["use"] and code == 0
@@ -240,6 +249,9 @@ def _session(screen, p: Paths, kc, run_command: Runner, clock: Callable[[], floa
         if args[0] == "add":
             code, out, err = _execute_on_terminal(screen, args, run_command)
         else:
+            waiting = switching_line(args)
+            if waiting is not None:
+                _draw(screen, model, summary, waiting)          # drawn and refreshed before the swap starts
             code, out, err = execute(args, run_command)
         result = result_line(out, err)
         try:

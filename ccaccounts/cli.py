@@ -128,19 +128,30 @@ def _forget_relogin(st: State, name: str) -> None:
     _drop_notes(st, name, RELOGIN_NOTES)
 
 
-def _take_by_hand(ctx: Ctx, work: Work, account: Account) -> None:
-    """`use` and `lock`: park a login made by hand, switch to `account` (the owner's choice, so at a
-    wall and holding back), then drop what the tool last knew about it and look at it afresh."""
+def _take_by_hand(ctx: Ctx, work: Work, account: Account, release_lock: bool) -> None:
+    """`use` and `lock`: park a login made by hand (with the books the watcher keeps for one), switch to
+    `account` (the owner's choice, so at a wall and holding back), then drop what the tool last knew
+    about it and look at it afresh. With `release_lock` (`use`), a lock held on another account ends
+    once the switch is done (ruling R26) and that is said after the result line."""
+    held = work.s.lock
+    previous = work.st.active
     adopted = swap.adopt_live(ctx.p, ctx.kc, work.s, work.st, work.now)
-    if adopted is not None and adopted.startswith("added:"):
-        ctx.say("new account %s added last: it is the login signed in by hand" % adopted[len("added:"):])
+    if adopted is not None:
+        kind, name = adopted.split(":", 1)
+        swap.record_hand_login(ctx.p, work.s, work.st, name, previous, work.now)
+        if kind == "added":
+            ctx.say("new account %s added last: it is the login signed in by hand" % name)
     done = swap.switch_to(ctx.p, ctx.kc, work.s, work.st, account.name, "manual", work.now,
                           at_wall=True, sleep=ctx.sleep, clock=ctx.now)
     if done.get("noop"):
         work.st.hold_back = True                      # switch_to sets it when it switches; this is the same choice
+        readings.mark_stale(ctx.p)                    # as a switch does: what follows is read afresh
     ctx.say(("already on %s" if done.get("noop") else "now on %s") % account.name)
     work.st.out_until.pop(account.name, None)
     readings.forget_limits(ctx.p, account.email)
+    if release_lock and held and held != account.name:
+        work.s.lock = None
+        ctx.say("lock on %s released" % held)
 
 
 # --------------------------------------------------------------------------- status and usage
@@ -198,7 +209,9 @@ def _marks(s: Settings, st: State, account: Account, now: int) -> List[str]:
         marks.append("locked")
     until = st.out_until.get(account.name)
     if isinstance(until, (int, float)) and until > now:
-        marks.append("out until " + _stamp("%H:%M", until))
+        # HH:MM alone says "today"; another (local) day carries its weekday, as the weekly reset does.
+        day = "" if _stamp("%Y-%m-%d", until) == _stamp("%Y-%m-%d", now) else _weekday(int(until)) + " "
+        marks.append("out until " + day + _stamp("%H:%M", until))
     return marks
 
 
@@ -303,7 +316,7 @@ def _usage(ctx: Ctx, args: List[str]) -> int:
 def _use(ctx: Ctx, args: List[str]) -> int:
     (name,) = _args(args, 1)
     with _changing(ctx) as work:
-        _take_by_hand(ctx, work, store.account(work.s, name))
+        _take_by_hand(ctx, work, store.account(work.s, name), release_lock=True)
     return 0
 
 
@@ -311,7 +324,7 @@ def _lock(ctx: Ctx, args: List[str]) -> int:
     (name,) = _args(args, 1)
     with _changing(ctx) as work:
         account = store.account(work.s, name)
-        _take_by_hand(ctx, work, account)
+        _take_by_hand(ctx, work, account, release_lock=False)    # the lock moves here instead
         work.s.lock = name
     ctx.say("locked on %s" % name)
     return 0
@@ -448,6 +461,8 @@ def _login(ctx: Ctx, args: List[str]) -> int:
             swap.write_live(ctx.p, ctx.kc, new_login, identity, ctx.sleep, now=work.now)
         swap.park(ctx.p, ctx.kc, work.s, new_login, identity)
         _forget_relogin(work.st, name)
+        if account.paused == "failing":           # a switch to it failed; a fresh login is the cure
+            account.paused = ""
     ctx.say("login of %s renewed" % name)
     return 0
 

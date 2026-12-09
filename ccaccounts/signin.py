@@ -4,16 +4,19 @@
 whose service is `Claude Code-credentials-<first 8 hex of sha256(folder path)>` (account: the user), and
 the identity in `<folder>/.claude.json`. Running it with a folder of our own therefore signs in without
 touching the login Claude Code is using. `sign_in` reads both, deletes the temporary item and folder
-(whatever happened) and returns the login and the identity; only that one copy exists afterwards.
+(whatever happened) and returns the login and the identity; only that one copy exists afterwards. A
+sign-in that is killed cannot clean up: the next one removes such leftovers once they are an hour old.
 
 Every error here is a fixed one-line text: nothing from the keychain item or the file is ever shown.
 """
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
+import time
 import unicodedata
 from pathlib import Path
 from typing import Optional, Tuple
@@ -22,6 +25,8 @@ from ccaccounts.keychain import KeychainError
 from ccaccounts.paths import LIVE_SERVICE, Paths
 
 FOLDER_PREFIX = "signin-"
+_FOLDER_NAME = re.compile(re.escape(FOLDER_PREFIX) + r"[0-9a-f]{8}")     # what `_make_folder` names
+LEFTOVER_AGE = 3600          # a `signin-*` folder older than this is what a killed sign-in left behind
 
 
 class SignInError(Exception):
@@ -85,12 +90,35 @@ def _remove(kc, service: str, account: str, folder: Path) -> bool:
     return gone
 
 
+def _sweep(p: Paths, kc, now: float) -> None:
+    """Remove what a sign-in that was killed left behind: every `signin-*` folder in `Paths.home` not
+    changed for LEFTOVER_AGE seconds, and the temporary keychain item its path names. A younger folder
+    may belong to a sign-in that is still waiting at the browser and stays. When the item cannot be
+    deleted the folder stays too (it is what names the item), and the next sign-in tries again; nothing
+    here stops this sign-in."""
+    try:
+        entries = list(p.home.iterdir())
+    except OSError:
+        return
+    for folder in entries:
+        try:
+            if (not _FOLDER_NAME.fullmatch(folder.name) or folder.is_symlink() or not folder.is_dir()
+                    or folder.stat().st_mtime > now - LEFTOVER_AGE):
+                continue
+            kc.delete(service_for(str(folder)), p.user)
+            shutil.rmtree(str(folder))
+        except (KeychainError, OSError, ValueError):
+            continue
+
+
 def sign_in(p: Paths, kc, claude_bin: str, email: Optional[str], sso: bool, *,
-            run=subprocess.run) -> Tuple[dict, dict]:
+            run=subprocess.run, clock=time.time) -> Tuple[dict, dict]:
     """Run `claude auth login --claudeai [--email ADDR] [--sso]` with the terminal attached, in a new
     folder `Paths.home/signin-<8 hex>` (0700). Returns (login, identity): the `claudeAiOauth` dict and the
     `oauthAccount` dict, with the same `accountUuid`. Raises SignInError, KeychainError (the temporary
-    item could not be read) or whatever `run` raises, after removing the folder and the item."""
+    item could not be read) or whatever `run` raises, after removing the folder and the item. Leftovers
+    of earlier sign-ins older than an hour are removed first (`_sweep`, `clock` gives the time)."""
+    _sweep(p, kc, clock())
     folder = _make_folder(p)
     config_dir = str(folder)
     service = service_for(config_dir)

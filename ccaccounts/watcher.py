@@ -486,22 +486,17 @@ class _Tick:
         if adopted is None:
             return
         kind, name = adopted.split(":", 1)
-        # Readings so far were made under the previous login, and stalls from before now are not
-        # the new account's.
-        readings.mark_stale(self.p)
-        # The owner chose this account by hand: look at it afresh, not through what was last known
-        # about it (its allowance may have changed). If it really is at a limit, the next request
-        # stops and the wall rule takes over.
-        self.st.out_until.pop(name, None)
-        account = self.account(name)
-        if account is not None:
-            readings.forget_limits(self.p, account.email)
-        entry = {"at": self.now, "from": previous, "to": name, "reason": "hand-login"}
-        self.st.last_switch = entry
-        store.append_switch(self.p, entry)
+        swap.record_hand_login(self.p, self.s, self.st, name, previous, self.now)    # shared with `acct use`
         self.say("adopted the hand login of %s (%s)" % (name, "new account" if kind == "added" else "known account"))
         if kind == "added":
             self.notify("New account %s added last" % name)
+        held = self.s.lock
+        if held and held != name:
+            # Ruling R26: signing in to another account by hand is the owner's choice; a lock left on
+            # the old one would say the opposite of what is in use.
+            self.s.lock = None
+            self.say("lock on %s released: %s was signed in by hand" % (held, name))
+            self.notify("Lock on %s released: you signed in to %s" % (held, name))
 
     def park_renewed(self, live, parked: Dict[str, object]) -> None:
         """Claude Code renewed the login of the account in use: the parked copy is dead, park the new one."""

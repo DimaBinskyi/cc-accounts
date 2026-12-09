@@ -262,6 +262,12 @@ class StatusTests(CliTestCase):
                                    "  paused (manual)  re-login needed  locked  out until 21:00")
         self.assertEqual(lines[2], "automatic: on · lock: pers · last switch: 18:35 kz → pers (wall)")
 
+    def test_an_out_until_on_another_day_carries_its_weekday(self):
+        self.edit_state(lambda st: st.out_until.update({"pers": NOW + 5 * 3600}))       # Thursday 01:00
+        self.assertTrue(self.ok("status").splitlines()[1].endswith("out until Thu 01:00"))
+        self.edit_state(lambda st: st.out_until.update({"pers": NOW + 3 * 3600 + 59 * 60}))   # 23:59 today
+        self.assertTrue(self.ok("status").splitlines()[1].endswith("out until 23:59"))
+
     def test_an_out_until_in_the_past_is_not_shown(self):
         self.edit_state(lambda st: st.out_until.update({"pers": NOW - 5}))
         self.assertNotIn("out until", self.ok("status"))
@@ -629,6 +635,81 @@ class UseTests(CliTestCase):
         self.assertEqual(self.fails("use"), "usage: acct use <name>")
         self.assertEqual(self.fails("use", "kz", "pers"), "usage: acct use <name>")
 
+    # --- ruling R26: a manual choice releases a lock held on another account
+
+    def test_use_releases_a_lock_held_on_another_account(self):
+        self.edit_settings(lambda s: setattr(s, "lock", "kz"))
+        self.assertEqual(self.ok("use", "pers"), "now on pers\nlock on kz released\n")
+        self.assertEqual((self.settings().lock, self.state().active, self.live_uuid()), (None, "pers", PERS))
+        self.assertNotIn("lock: kz", self.ok("status"))
+        self.assertNotIn("🔒", "".join(self.bar_conf_lines()))
+
+    def test_use_of_the_account_in_use_releases_a_lock_held_on_another_one(self):
+        self.edit_settings(lambda s: setattr(s, "lock", "pers"))
+        self.assertEqual(self.ok("use", "kz"), "already on kz\nlock on pers released\n")
+        self.assertIsNone(self.settings().lock)
+
+    def test_use_of_the_locked_account_keeps_the_lock(self):
+        self.edit_settings(lambda s: setattr(s, "lock", "kz"))
+        self.assertEqual(self.ok("use", "kz"), "already on kz\n")
+        self.assertEqual(self.settings().lock, "kz")
+
+    def test_a_failed_use_keeps_the_lock(self):
+        self.edit_settings(lambda s: setattr(s, "lock", "kz"))
+        del self.kc.items[LIVE]
+        self.fails("use", "pers")
+        self.assertEqual(self.settings().lock, "kz")
+
+    def test_lock_moves_the_lock_from_another_account(self):
+        self.edit_settings(lambda s: setattr(s, "lock", "kz"))
+        self.assertEqual(self.ok("lock", "pers"), "now on pers\nlocked on pers\n")
+        self.assertEqual((self.settings().lock, self.state().active), ("pers", "pers"))
+
+    # --- the bookkeeping of a hand login and of "already on"
+
+    def add_session_reading(self, sid="s1", reading="45 1796850000 8 1797000000"):
+        sess = self.p.bar_dir / "sess" / sid
+        sess.parent.mkdir(parents=True, exist_ok=True)
+        sess.write_text("%s\t0\t%d\t%s\n%s\n" % ("", NOW, "/nowhere.jsonl", reading))
+        return sess.with_name(sid + ".stale")
+
+    def test_use_of_the_account_in_use_marks_the_readings_stale(self):
+        stale = self.add_session_reading()
+        self.assertEqual(self.ok("use", "kz"), "already on kz\n")
+        self.assertEqual(stale.read_text(), "45 1796850000 8 1797000000\n")
+
+    def test_lock_of_the_account_in_use_marks_the_readings_stale(self):
+        stale = self.add_session_reading()
+        self.ok("lock", "kz")
+        self.assertTrue(stale.exists())
+
+    def test_use_that_adopts_a_hand_login_keeps_the_same_books_as_the_watcher(self):
+        self.kc.items[LIVE] = {"claudeAiOauth": login(PERS, "pers-hand", PERS_ENDS, sub="max")}
+        self.write_claude_json({"oauthAccount": PERS_ID})
+        self.edit_state(lambda st: st.out_until.update({"pers": NOW + 3000}))
+        stale = self.add_session_reading()
+        with mock.patch.object(swap, "record_hand_login", wraps=swap.record_hand_login) as record:
+            self.assertEqual(self.ok("use", "pers"), "already on pers\n")
+        self.assertEqual(record.call_count, 1)
+        self.assertTrue(stale.exists())
+        self.assertEqual(self.state().out_until, {})
+        self.assertFalse((self.p.bar_dir / "acct" / "pers@example.com").exists())
+        self.assertEqual(store.last_switches(self.p, 5), [{"at": NOW, "from": "kz", "to": "pers", "reason": "hand-login"}])
+        self.assertEqual(self.state().last_switch, {"at": NOW, "from": "kz", "to": "pers", "reason": "hand-login"})
+
+    def test_use_that_adopts_a_hand_login_and_switches_on_logs_both(self):
+        self.kc.items[LIVE] = {"claudeAiOauth": login(PERS, "pers-hand", PERS_ENDS, sub="max")}
+        self.write_claude_json({"oauthAccount": PERS_ID})
+        self.assertEqual(self.ok("use", "kz"), "now on kz\n")
+        self.assertEqual([(e["from"], e["to"], e["reason"]) for e in store.last_switches(self.p, 5)],
+                         [("pers", "kz", "manual"), ("kz", "pers", "hand-login")])
+
+    def test_an_unknown_login_without_its_identity_asks_to_try_again(self):
+        self.kc.items[LIVE] = {"claudeAiOauth": login(NEW, "new-1", ts(2027, 1, 20), sub="max")}
+        self.assertEqual(self.fails("use", "pers"),
+                         'the signed-in login belongs to an account this tool does not know; '
+                         'try "acct use" again in a moment')
+
 
 class PauseResumeLockTests(CliTestCase):
     def test_pause_resume(self):
@@ -855,6 +936,21 @@ class LoginTests(CliTestCase):
         self.signed_in = SignInError("the sign-in produced no usable login; nothing was changed")
         self.assertEqual(self.fails("login", "kz"), "the sign-in produced no usable login; nothing was changed")
         self.assertEqual(self.state().relogin, ["kz", "pers"])
+
+    def test_login_clears_a_failing_pause_of_that_account_only(self):
+        self.edit_settings(lambda s: (setattr(s.accounts[0], "paused", "failing"),
+                                      setattr(s.accounts[1], "paused", "failing")))
+        self.signed_in = (login(PERS, "pers-2", ts(2027, 2, 1), sub="max"), PERS_ID)
+        self.ok("login", "pers")
+        self.assertEqual([a.paused for a in self.settings().accounts], ["failing", ""])
+
+    def test_login_keeps_a_pause_for_another_reason(self):
+        self.signed_in = (login(PERS, "pers-2", ts(2027, 2, 1), sub="max"), PERS_ID)
+        self.ok("login", "pers")                     # the fixture's pers is paused for paid usage
+        self.assertEqual(store.account(self.settings(), "pers").paused, "paid-usage")
+        self.edit_settings(lambda s: setattr(s.accounts[1], "paused", "manual"))
+        self.ok("login", "pers")
+        self.assertEqual(store.account(self.settings(), "pers").paused, "manual")
 
     def test_login_passes_sso_to_the_sign_in(self):
         self.signed_in = (login(PERS, "pers-2", ts(2027, 2, 1), sub="max"), PERS_ID)
@@ -1196,6 +1292,47 @@ class SignInTests(unittest.TestCase):
         self.assertIn("could not be removed", str(caught.exception))
         self.assertNotIn(SECRET, str(caught.exception))
         self.assertEqual([e.name for e in self.p.home.iterdir() if e.name.startswith("signin-")], [])
+
+    def leftover(self, name, age):
+        """A `signin-*` folder a crashed sign-in left `age` seconds ago, with its temporary item."""
+        folder = self.p.home / name
+        folder.mkdir(parents=True, mode=0o700)
+        (folder / ".claude.json").write_text("{}", encoding="utf-8")
+        os.utime(str(folder), (NOW - age, NOW - age))
+        service = signin.service_for(str(folder))
+        self.kc.items[(service, USER)] = {"claudeAiOauth": login(NEW, "left-" + name, sub="max")}
+        return folder, (service, USER)
+
+    def test_sign_in_first_removes_leftovers_older_than_an_hour_with_their_items(self):
+        old, old_item = self.leftover("signin-0000aaaa", 3601)
+        fresh, fresh_item = self.leftover("signin-0000bbbb", 3599)
+        other = self.p.home / "keep-me"
+        other.mkdir()
+        os.utime(str(other), (NOW - 99999, NOW - 99999))
+        signin.sign_in(self.p, self.kc, "claude", None, False, run=self.claude, clock=lambda: NOW)
+        self.assertFalse(old.exists())
+        self.assertNotIn(old_item, self.kc.items)
+        self.assertIn(old_item, self.kc.deletes)
+        self.assertTrue(fresh.exists())                 # maybe another sign-in that is still running
+        self.assertIn(fresh_item, self.kc.items)
+        self.assertTrue(other.exists())
+        self.assertLess(self.kc.deletes.index(old_item), len(self.kc.deletes) - 1)   # before its own clean-up
+        self.assertNotIn(LIVE, self.kc.deletes)
+
+    def test_a_leftover_that_cannot_be_removed_does_not_stop_the_sign_in(self):
+        old, old_item = self.leftover("signin-0000aaaa", 7200)
+        original = self.kc.delete
+
+        def delete(service, account):
+            if (service, account) == old_item:
+                self.kc.deletes.append((service, account))
+                raise KeychainError("deleting keychain service %r failed (simulated)" % service)
+            original(service, account)
+        self.kc.delete = delete
+        the_login, _ = signin.sign_in(self.p, self.kc, "claude", None, False, run=self.claude, clock=lambda: NOW)
+        self.assertEqual(the_login["accountUuid"], NEW)
+        self.assertIn(old_item, self.kc.items)
+        self.assertTrue(old.exists())                    # its folder names the item: tried again next time
 
     def test_a_failed_delete_does_not_hide_the_first_failure(self):
         self.kc.fail_delete = True

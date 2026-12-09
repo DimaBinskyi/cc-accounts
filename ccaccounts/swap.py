@@ -507,8 +507,8 @@ def switch_to(p: Paths, kc, s: Settings, st: State, name: str, reason: str, now:
             return {"noop": True, "at": now, "to": name}
         source = _owner(s, live_login)                                             # step 4
         if source is None:
-            raise SwapError("the signed-in login belongs to an account this tool does not know; run adopt first",
-                            retry=False)
+            raise SwapError("the signed-in login belongs to an account this tool does not know; "
+                            'try "acct use" again in a moment', retry=False)
         lock_seen = _wait_for_renewal(p, sleep)                                    # step 5
         if not at_wall and _due_for_renewal(live_login, now, lock_seen):          # step 6
             raise SwapError("the signed-in login of %s is due for renewal; try again once Claude Code has "
@@ -561,6 +561,23 @@ def adopt_live(p: Paths, kc, s: Settings, st: State, now: int, live: Any = _UNTO
     st.active = added.name
     st.hold_back = True
     return "added:" + added.name
+
+
+def record_hand_login(p: Paths, s: Settings, st: State, name: str, previous: Optional[str], now: int) -> dict:
+    """The books after `adopt_live` took a login made by hand; the watcher and `acct use`/`acct lock`
+    both keep them through this. Readings so far were made under the previous login (stale marks); the
+    owner chose this account by hand, so it is looked at afresh, not through what was last known about
+    it (its out-until and last-seen numbers go: if it really is at a limit, the next request stops and
+    the wall rule takes over); and the hand login goes into the switch log. Returns the log entry."""
+    readings.mark_stale(p)
+    st.out_until.pop(name, None)
+    account = next((a for a in s.accounts if a.name == name), None)
+    if account is not None:
+        readings.forget_limits(p, account.email)
+    entry = {"at": now, "from": previous, "to": name, "reason": "hand-login"}
+    st.last_switch = entry
+    store.append_switch(p, entry)
+    return entry
 
 
 def storage_check(p: Paths, kc) -> List[str]:

@@ -94,7 +94,8 @@ working or whose input line holds a draft, type outside cmux (it only notifies),
 account that can spend them is taken out of automatic use (`⏸ paid`).
 
 Automatic switching on or off: `acct auto on` / `acct auto off`. `acct lock <name>` pins one account whatever
-the limits say.
+the limits say. Choosing another account yourself ends the lock: `acct use <other>` says `lock on <name>
+released`, and a `/login` by hand to another account does too (with a notification).
 
 ## Where things live
 

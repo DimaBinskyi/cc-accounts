@@ -157,9 +157,23 @@ class DetectionTests(unittest.TestCase):
         self.assertFalse(is_working(IDLE))
         self.assertFalse(is_working(MENU))
         self.assertFalse(is_working(""))
-        for line in ("1. Stop and wait for limit to reset", "2. Don't continue automatically",
+        for line in ("1. Stop and wait for limit to reset", "2. Don\u2019t continue automatically",
                      "3. Switch to usage credits", "4. Upgrade your plan"):
             self.assertIn(line, MENU)
+
+
+    def test_real_menu_screen_is_a_menu_and_never_an_empty_input(self):
+        # Captured from a real limit menu: the selector `❯` is indented, and the menu
+        # takes the place of the input box (no input line, no rules below it).
+        self.assertTrue(menu_open(MENU))
+        self.assertFalse(input_is_empty(MENU))
+        self.assertFalse(is_working(MENU))
+        self.assertIn("  ❯ 1. Stop and wait for limit to reset", MENU)
+        self.assertIn("\u2019", MENU)
+        self.assertIn("▔▔▔▔▔", MENU)
+        self.assertIsNone(input_text(MENU))  # the indented selector is not an input line
+        # with earlier messages above it, the screen is still not an empty input
+        self.assertFalse(input_is_empty("❯ some old message\n" + MENU))
 
 
 class CmuxCallTests(unittest.TestCase):
@@ -217,6 +231,48 @@ class CmuxCallTests(unittest.TestCase):
             self.assertFalse(cmux.send_key(SURFACE, "escape"), repr(error))
             self.assertFalse(cmux.notify("t", "b"), repr(error))
             self.assertEqual(len(run.calls), 5)
+
+    def test_value_error_and_undecodable_output_never_raise(self):
+        embedded_nul = ValueError("embedded null byte")
+        undecodable = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        self.assertIsInstance(undecodable, ValueError)
+        for error in (embedded_nul, undecodable):
+            cmux, run = _cmux(raises=error)
+            self.assertEqual(cmux.screen(SURFACE), "", repr(error))
+            self.assertFalse(cmux.send_text(SURFACE, "continue"), repr(error))
+            self.assertFalse(cmux.send_key(SURFACE, "enter"), repr(error))
+            self.assertFalse(cmux.notify("title", "body"), repr(error))
+            self.assertFalse(cmux.notify("ti\x00tle", "bo\x00dy"), repr(error))
+            self.assertEqual(len(run.calls), 5)
+
+    def test_surface_must_be_a_uuid_or_a_surface_ref(self):
+        # `cmux ... --surface ""` falls back to the FOCUSED pane, so anything that is not
+        # a real address must be refused here, before cmux is called.
+        refused = [
+            "", " ", "   ", "\t", "\n", "-x", "--help", "-", "--surface",
+            SURFACE + " ", " " + SURFACE, SURFACE + "\n", SURFACE + "\x00", SURFACE[:8] + "\x00" + SURFACE[9:],
+            "\x00", SURFACE[:-1], SURFACE + "0", SURFACE.replace("-", ""), "{" + SURFACE + "}",
+            SURFACE.replace("1", "g", 1), "0" * 36, "１１１１１１１１" + SURFACE[8:],  # fullwidth digits
+            "surface:", "surface:abc", "surface:12 ", " surface:12", "surface:12\n", "surface:-1",
+            "surface:1\x00", "Surface:1", "surface 1", "surface:\u0661\u0662", "pane:1", "workspace:1", None,
+        ]
+        cmux, run = _cmux(screens=["live screen"])
+        for surface in refused:
+            self.assertEqual(cmux.screen(surface), "", repr(surface))
+            self.assertFalse(cmux.send_text(surface, "continue"), repr(surface))
+            self.assertFalse(cmux.send_key(surface, "enter"), repr(surface))
+            self.assertFalse(cmux.send_key(surface, "escape"), repr(surface))
+        self.assertEqual(run.calls, [])
+
+    def test_a_uuid_and_a_surface_ref_are_accepted(self):
+        accepted = [SURFACE, SURFACE.upper(), "AbCdEf01-2345-6789-aBcD-eF0123456789",
+                    "surface:1000050020", "surface:1", "surface:0042"]
+        for surface in accepted:
+            cmux, run = _cmux(screens=["live screen"])
+            self.assertEqual(cmux.screen(surface), "live screen", surface)
+            self.assertTrue(cmux.send_text(surface, "continue"), surface)
+            self.assertTrue(cmux.send_key(surface, "enter"), surface)
+            self.assertEqual([c[3] for c in run.calls], [surface] * 3, surface)  # passed through unchanged
 
     def test_send_key_rejects_other_keys(self):
         cmux, run = _cmux()
@@ -323,6 +379,13 @@ class ContinuePaneTests(unittest.TestCase):
         cmux, run = _cmux(screens=[MENU, TYPED])
         self.assertEqual(self._continue(cmux), "skipped-input")
         self.assertEqual(run.steps(), ["read", "key:escape", "read"])
+
+    def test_continue_pane_with_an_empty_or_odd_surface_is_gone_and_sends_nothing(self):
+        for surface in ("", "   ", "-x", SURFACE + " ", "surface:", None):
+            cmux, run = _cmux(screens=[IDLE])
+            self.assertEqual(continue_pane(cmux, surface, sleep=self.sleeps.append), "gone", repr(surface))
+            self.assertEqual(run.calls, [], repr(surface))
+        self.assertEqual(self.sleeps, [])
 
     def test_continue_pane_gone(self):
         # Review Focus 4: the binary is missing / the call fails -> "gone"

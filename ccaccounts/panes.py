@@ -13,6 +13,7 @@ Nothing here raises: a missing binary, a timeout or a failing command is a
 failed call (`""` for a screen, `False` for the rest).
 """
 import os
+import re
 import subprocess
 import time
 from typing import List, Optional
@@ -26,6 +27,14 @@ _RULE = "─"
 _MENU_MARK = "Stop and wait for limit to reset"
 _WORKING_MARK = "esc to interrupt"
 _WORD = "continue"
+# A pane is addressed by its UUID or by a cmux ref. cmux falls back to the pane the
+# person is looking at when --surface is empty or blank, so nothing else may reach it.
+_SURFACE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+                      r"|surface:[0-9]+")
+
+
+def _is_surface(surface: str) -> bool:
+    return isinstance(surface, str) and _SURFACE.fullmatch(surface) is not None
 
 
 class Cmux:
@@ -40,12 +49,16 @@ class Cmux:
         try:
             done = self._run([self._bin] + args, capture_output=True, text=True,
                              timeout=_TIMEOUT, env=env)
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError, ValueError):
+            # ValueError: a NUL in an argument, or output that does not decode.
             return None
         return done if done.returncode == 0 else None
 
     def screen(self, surface: str, lines: int = 40) -> str:
-        """The pane's text, or "" when the pane is gone or cmux fails."""
+        """The pane's text, or "" when the pane is gone, cmux fails or `surface`
+        is not a UUID or a `surface:<n>` ref (cmux is then not called)."""
+        if not _is_surface(surface):
+            return ""
         done = self._call(["read-screen", "--surface", surface, "--lines", str(lines)])
         return (done.stdout or "") if done is not None else ""
 
@@ -54,13 +67,17 @@ class Cmux:
         control characters (newline, carriage return, tab, Esc, ...), which a
         terminal takes as keys, and any backslash, because `cmux send` reads
         escape sequences itself: the characters a, backslash, n, b submit "a" as
-        a line and leave "b" on the next one."""
+        a line and leave "b" on the next one. Also refuses (False) a `surface`
+        that is not a UUID or a `surface:<n>` ref, so text never goes to a pane
+        cmux picks for itself."""
+        if not _is_surface(surface):
+            return False
         if "\\" in text or any(ord(c) < 32 or ord(c) == 127 for c in text):
             return False
         return self._call(["send", "--surface", surface, text]) is not None
 
     def send_key(self, surface: str, key: str) -> bool:
-        if key not in _KEYS:
+        if not _is_surface(surface) or key not in _KEYS:
             return False
         return self._call(["send-key", "--surface", surface, key]) is not None
 
@@ -116,9 +133,21 @@ def is_working(screen: str) -> bool:
 def continue_pane(cmux: Cmux, surface: str, sleep=time.sleep) -> str:
     """Types `continue` and Enter into a pane that is stalled on a limit.
 
-    Returns "typed", "skipped-input" (the person's own text is in the input box,
-    or the box cannot be seen to be empty), "working", "menu" (the limit menu would not close) or "gone" (no
-    screen, or a cmux call failed)."""
+    Returns:
+      "typed"          Enter was sent: no menu on screen and the input line held
+                       exactly the word just typed.
+      "skipped-input"  the person's own text is in the input box, or the box
+                       cannot be seen to be empty. Also returned when, after the
+                       word was typed, the input line holds anything but exactly
+                       that word: the typed word stays in the input box (maybe
+                       among other text) and no Enter is sent.
+      "working"        Claude is busy.
+      "menu"           the limit menu would not close, or it appeared after the
+                       word was typed. In the second case the word `continue` is
+                       left in the input box and no Enter was sent.
+      "gone"           no screen (the pane is gone, `surface` is not a valid
+                       address, or a cmux call failed), or Enter failed.
+    """
     screen = cmux.screen(surface)
     if screen == "":
         return "gone"

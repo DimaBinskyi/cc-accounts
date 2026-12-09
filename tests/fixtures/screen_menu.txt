@@ -1,6 +1,11 @@
 ⏺ DONE
 
-❯ 1. Stop and wait for limit to reset
-  2. Don't continue automatically
-  3. Switch to usage credits
-  4. Upgrade your plan
+∷ Usage limit reached · set to
+  continue automatically at 6:10pm
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  What do you want to do?
+  ❯ 1. Stop and wait for limit to reset
+    2. Don’t continue automatically
+    3. Switch to usage credits
+    4. Upgrade your plan
+  Enter to confirm · Esc to cancel

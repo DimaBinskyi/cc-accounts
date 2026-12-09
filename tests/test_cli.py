@@ -908,7 +908,7 @@ class TableTests(CliTestCase):
         for word in ("help", "-h", "--help"):
             out = self.ok(word)
             for name in ("status", "use", "pause", "resume", "lock", "unlock", "auto", "order", "rename",
-                         "label", "add", "login", "remove", "usage", "watch", "tick"):
+                         "label", "add", "login", "remove", "usage", "watch", "tick", "install", "uninstall"):
                 self.assertRegex(out, r"(?m)^  %s\b" % name)
 
     def test_unknown_name_exits_1_with_one_line(self):

@@ -7,6 +7,8 @@ their own (`COMMANDS["name"] = Command(...)`).
 Commands that change settings or state run under the store lock, save both files and rewrite the status
 bar's accounts file. `status` and `usage` only read and take no lock, so they answer while a swap runs.
 `add` and `login` wait for a person at a browser: the lock is taken only after the sign-in is done.
+`install` and `uninstall` (install.py) print their own lines; when a step had a problem they end with one
+error line and exit code 1.
 
 No line printed here carries a token: values from the keychain are never printed, and the error texts
 come from fixed messages (see `swap.SwapError`, `keychain.KeychainError`, `signin.SignInError`).
@@ -15,13 +17,14 @@ import contextlib
 import os
 import re
 import shlex
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 
-from ccaccounts import panes, readings, signin, store, swap, watcher
+from ccaccounts import install, panes, readings, signin, store, swap, watcher
 from ccaccounts.keychain import KeychainError, SecurityKeychain
 from ccaccounts.paths import LIVE_SERVICE, PARK_SERVICE, Paths
 from ccaccounts.signin import SignInError
@@ -55,6 +58,8 @@ class Ctx:
     sign_in: Callable
     sleep: Callable
     out: Any
+    run: Callable = subprocess.run                    # starts the processes `install` needs (launchctl, a test run)
+    where: Optional[install.Where] = None             # the places `install` writes to; None = the real ones
 
     def say(self, text: str) -> None:
         print(text, file=self.out)
@@ -474,6 +479,24 @@ def _tick(ctx: Ctx, args: List[str]) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- install and uninstall
+
+def _install(ctx: Ctx, args: List[str]) -> int:
+    _args(args, 0)
+    where = install.Where.from_env() if ctx.where is None else ctx.where
+    if install.install(ctx.p, ctx.kc, where, ctx.out, run=ctx.run, now=ctx.now, sleep=ctx.sleep):
+        raise CliError("install finished with problems; see the lines above")
+    return 0
+
+
+def _uninstall(ctx: Ctx, args: List[str]) -> int:
+    _args(args, 0)
+    where = install.Where.from_env() if ctx.where is None else ctx.where
+    if install.uninstall(ctx.p, where, ctx.out, run=ctx.run):
+        raise CliError("uninstall finished with problems; see the lines above")
+    return 0
+
+
 # --------------------------------------------------------------------------- the table and main
 
 def _help(ctx: Ctx, args: List[str]) -> int:
@@ -504,6 +527,8 @@ COMMANDS: Dict[str, Command] = {
     "usage": Command(_usage, "usage", "the status and the last five switches"),
     "watch": Command(_watch, "watch", "run the watcher (what the launch agent runs)"),
     "tick": Command(_tick, "tick", "run one round of the watcher and print what it did"),
+    "install": Command(_install, "install", "set up the watcher, status bar, skills and acct link on this Mac"),
+    "uninstall": Command(_uninstall, "uninstall", "remove the watcher, skills and acct link (logins stay parked)"),
     "help": Command(_help, "help", "this list"),
 }
 
@@ -574,12 +599,15 @@ def _error_line(error: BaseException) -> str:
 def main(argv: List[str], out=None, err=None, *, paths: Optional[Paths] = None, keychain=None, cmux=None,
          now: Optional[Callable[[], float]] = None, sign_in: Optional[Callable] = None,
          sleep: Optional[Callable] = None, isatty: Optional[Callable[[], bool]] = None,
-         environ: Optional[Mapping[str, str]] = None) -> int:
+         environ: Optional[Mapping[str, str]] = None, run: Optional[Callable] = None,
+         where: Optional[install.Where] = None) -> int:
     """Run one command. The keyword arguments are the seams: tests pass temporary `Paths`, a fake
     keychain, a stand-in for cmux, a fixed clock (a function returning epoch seconds), a stub sign-in
     `(p, kc, claude_bin, email, sso) -> (login, identity)` and a `sleep` that does not wait.
-    Only `acct` with no arguments looks at the last two: `isatty() -> bool` (by default: stdin and `out`
-    both are terminals) and `environ` (by default the process environment)."""
+    Only `acct` with no arguments looks at `isatty() -> bool` (by default: stdin and `out` both are
+    terminals) and `environ` (by default the process environment). Only `install` and `uninstall` use `run`
+    (a `subprocess.run` stand-in; by default the real one) and `where` (an `install.Where`; by default
+    the real places, from the environment): tests pass temporary folders for all of it."""
     out = sys.stdout if out is None else out
     err = sys.stderr if err is None else err
     try:
@@ -591,6 +619,8 @@ def main(argv: List[str], out=None, err=None, *, paths: Optional[Paths] = None, 
             sign_in=signin.sign_in if sign_in is None else sign_in,
             sleep=time.sleep if sleep is None else sleep,
             out=out,
+            run=subprocess.run if run is None else run,
+            where=where,
         )
         return _dispatch(ctx, list(argv),
                          (lambda: _is_terminal(sys.stdin) and _is_terminal(out)) if isatty is None else isatty,

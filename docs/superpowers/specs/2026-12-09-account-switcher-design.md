@@ -134,10 +134,15 @@ Paid extra usage
 
 ## 9. Open checks
 
-To be run on 9 Dec after 20:20 with the spike; results will be written here.
+Run on 9 Dec between 20:23 and 20:27 with the spike (`part_b.py t4`, `t5`, `resume`), the personal login live and Koolzone as the other account. All three passed; the results are under the list.
 1. **A parked login whose access token has expired** (after about 8 hours every parked login is in that state). Expected: Claude Code renews it by itself on the first request. If it does not, the watcher has to renew parked logins before swapping them in, which is one more component.
 2. **A swap while a session is in the middle of a long turn.** Decides how long the watcher waits before typing "continue" and whether an early move can interrupt a turn.
 3. **A new process resuming a conversation saved under the other account** (`claude --resume`). Organisations with limited retention can refuse this **[code]**. If refused, a pane restarted after a switch needs `--fork-session`; the tool would only tell Dima.
+
+Results **[live]**:
+1. **Passed.** The parked Koolzone login was marked as expired two minutes earlier and swapped in. The session's next message was answered by Koolzone (5-hour window 0%, reset 01:20) within 2 seconds. Afterwards the live login had a new access token and a new refresh token, valid for 480 minutes; the end of the login (7 Jan 2027) did not move. Claude Code renews by itself, so the watcher needs no renewal step. Because the refresh token changes at a renewal, the copy parked before it is dead: the swap must always park the live login first, as section 8 says.
+2. **Passed.** A session was in one turn of eight 6-second shell calls when the login was swapped (login only, no identity). Its requests moved to Koolzone between 10 and 15 seconds after the swap, in the middle of the turn, with no error, and the turn finished normally. A session reads the login again about 30 seconds after it last read it, so a busy session follows within 30 seconds. An early move does not interrupt a turn; 35 seconds before typing "continue" stays.
+3. **Passed.** A conversation started by one process on the personal account was resumed by a new process (`claude -p --resume`) while the Koolzone login was live, and again after the personal login was back. All three calls answered without an error or a refusal. The test does not show which account answered the resumed call; that a conversation carries on across accounts was shown in the afternoon's test.
 
 Known and accepted: sessions keep the previous organisation's rules file and model list until restarted **[code]**.
 

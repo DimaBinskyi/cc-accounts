@@ -126,6 +126,34 @@ class LimitsTests(ReadingsTestCase):
                          Limits(45, NOW + 100, 8, NOW + 200))
 
 
+class ForgetLimitsTests(ReadingsTestCase):
+    def test_forget_limits_removes_the_accounts_numbers_only(self):
+        self.write_acct("a@example.com", "100 %d 100 %d\n" % (NOW + 100, NOW + 200))
+        self.write_acct("b@example.com", "45 %d 8 %d\n" % (NOW + 100, NOW + 200))
+        readings.forget_limits(self.p, "a@example.com")
+        self.assertEqual(readings.read_limits(self.p, "a@example.com", NOW), Limits(None, 0, None, 0))
+        self.assertEqual(readings.read_limits(self.p, "b@example.com", NOW), Limits(45, NOW + 100, 8, NOW + 200))
+
+    def test_forget_limits_missing_file_or_directory_is_fine(self):
+        readings.forget_limits(self.p, "none@example.com")              # no acct/ directory at all
+        self.write_acct("b@example.com", "45 1 8 2\n")
+        readings.forget_limits(self.p, "none@example.com")
+        self.assertTrue((self.p.bar_dir / "acct" / "b@example.com").exists())
+
+    def test_forget_limits_leaves_anything_that_is_not_a_plain_account_file_alone(self):
+        self.write_acct("b@example.com", "45 1 8 2\n")
+        outside = self.p.bar_dir / "keep"
+        outside.write_text("x")
+        (self.p.bar_dir / "acct" / ".tmp.123").write_text("1 2 3 4\n")
+        (self.p.bar_dir / "acct" / "dir@example.com").mkdir()
+        for name in ("", ".", "..", "../keep", ".tmp.123", "a\0b", "dir@example.com"):
+            with self.subTest(name=name):
+                readings.forget_limits(self.p, name)
+        self.assertTrue(outside.exists())
+        self.assertTrue((self.p.bar_dir / "acct" / ".tmp.123").exists())
+        self.assertTrue((self.p.bar_dir / "acct" / "b@example.com").exists())
+
+
 class SessionsTests(ReadingsTestCase):
     def test_sessions_skip_old_and_malformed(self):
         self.write_sess("fresh", surface="surf-A", cache=NOW + 300, seen=NOW - 10, transcript="/t/a.jsonl")

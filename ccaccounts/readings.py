@@ -116,6 +116,18 @@ def read_limits(p: Paths, email: str, now: int) -> Limits:
     return Limits(p5, t5, p7, t7)
 
 
+def forget_limits(p: Paths, email: str) -> None:
+    """Forget the last-seen numbers of one account: remove `acct/<email>`, the file `read_limits`
+    reads. A missing file or directory is fine and nothing here raises. A name that is not a plain
+    account file (empty, holding "/", or starting with "." like a temp file) is left alone."""
+    if not email or "/" in email or email.startswith("."):
+        return
+    try:
+        (p.bar_dir / "acct" / email).unlink()
+    except (OSError, ValueError):
+        pass
+
+
 # --- sessions ----------------------------------------------------------------------------
 
 def _sess_dir(p: Paths) -> Path:

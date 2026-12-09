@@ -4,7 +4,9 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import stat
+import subprocess
 import tempfile
 import time
 import unicodedata
@@ -13,7 +15,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from unittest import mock
 
-from ccaccounts import cli, signin, store, swap, watcher
+from ccaccounts import cli, panes, picker, signin, store, swap, watcher
 from ccaccounts.keychain import FakeKeychain, KeychainError
 from ccaccounts.paths import LIVE_SERVICE, PARK_SERVICE, Paths
 from ccaccounts.signin import SignInError
@@ -234,7 +236,8 @@ class StatusTests(CliTestCase):
         self.assertEqual(self.ok("status"), STATUS)
 
     def test_no_arguments_print_status(self):
-        self.assertEqual(self.ok(), STATUS)
+        # Not on a terminal and not in a cmux pane: the seams say so, whatever the test run itself is attached to.
+        self.assertEqual(self.ok(isatty=lambda: False, environ={}), STATUS)
 
     def test_status_only_reads(self):
         before = sorted((str(e), e.stat().st_mtime_ns) for e in self.p.home.iterdir())
@@ -309,6 +312,191 @@ class StatusTests(CliTestCase):
         store.save_settings(self.p, Settings(accounts=[]))
         self.assertEqual(self.ok("status"), "no accounts yet; add one with: acct add <name>\n"
                                             "automatic: on · lock: none · last switch: 18:35 kz → pers (wall)\n")
+
+
+SURFACE = "11111111-2222-3333-4444-555555555555"
+
+
+class FakeSplitCmux:
+    """Stands in for panes.Cmux in the no-argument case: records the splits it is asked for."""
+
+    def __init__(self, opens=True):
+        self.opens = opens
+        self.splits = []
+
+    def split_below(self, surface, command):
+        self.splits.append((surface, command))
+        return self.opens
+
+
+class FakeTerminal:
+    """A stream that says whether it is a terminal and keeps what is written to it."""
+
+    def __init__(self, tty):
+        self.tty = tty
+        self.text = ""
+
+    def isatty(self):
+        return self.tty
+
+    def write(self, text):
+        self.text += text
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+class NoArgumentTests(CliTestCase):
+    """`acct` alone: the picker on a terminal, a split below the Claude pane for `! acct`, else the status."""
+
+    def picker_run(self, result=0):
+        patcher = mock.patch.object(picker, "run", return_value=result)
+        calls = patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def test_on_a_terminal_the_picker_runs(self):
+        run = self.picker_run(0)
+        self.assertEqual(self.acct(isatty=lambda: True, environ={}), (0, "", ""))
+        run.assert_called_once()
+        self.assertEqual(run.call_args[0], (self.p, self.kc))
+
+    def test_the_picker_exit_code_is_the_exit_code(self):
+        self.picker_run(3)
+        self.assertEqual(self.acct(isatty=lambda: True, environ={})[0], 3)
+
+    def test_the_picker_gets_the_clock_and_a_runner_with_the_same_seams(self):
+        run = self.picker_run()
+        self.ok(isatty=lambda: True, environ={})
+        kwargs = run.call_args[1]
+        self.assertEqual(kwargs["now"](), NOW)
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(kwargs["runner"](["resume", "pers"], out, err), 0)  # the same store and keychain, no cmux
+        self.assertEqual((out.getvalue(), err.getvalue()), ("resumed pers\n", ""))
+        self.assertEqual(self.settings().accounts[1].paused, "")
+        out.truncate(0)
+        out.seek(0)
+        self.assertEqual(kwargs["runner"](["status"], out, err), 0)
+        self.assertEqual(out.getvalue(), STATUS.replace("  paused (paid-usage)", ""))
+        self.assertEqual(kwargs["runner"](["use", "nobody"], out, err), 1)
+        self.assertEqual(err.getvalue(), "no account named nobody\n")
+
+    def test_on_a_terminal_in_a_cmux_pane_the_picker_runs_in_place(self):
+        run = self.picker_run()
+        cmux = FakeSplitCmux()
+        self.ok(isatty=lambda: True, environ={"CMUX_SURFACE_ID": SURFACE}, cmux=cmux)
+        run.assert_called_once()
+        self.assertEqual(cmux.splits, [])
+
+    def test_a_command_never_opens_the_picker(self):
+        run = self.picker_run()
+        cmux = FakeSplitCmux()
+        out = self.ok("status", isatty=lambda: True, environ={"CMUX_SURFACE_ID": SURFACE}, cmux=cmux)
+        self.assertEqual(out, STATUS)
+        run.assert_not_called()
+        self.assertEqual(cmux.splits, [])
+
+    def test_without_a_terminal_in_a_cmux_pane_a_split_opens_below_that_pane(self):
+        run = self.picker_run()
+        cmux = FakeSplitCmux()
+        out = self.ok(isatty=lambda: False, environ={"CMUX_SURFACE_ID": SURFACE}, cmux=cmux)
+        self.assertEqual(out, "account picker opened in the split below\n")
+        run.assert_not_called()
+        self.assertEqual(len(cmux.splits), 1)
+        surface, command = cmux.splits[0]
+        self.assertEqual(surface, SURFACE)
+        self.assertTrue(command.endswith("; exit"))
+        self.assertEqual(command, shlex.quote(str(cli.ACCT_LAUNCHER)) + "; exit")
+
+    def test_the_split_runs_the_launcher_next_to_the_package(self):
+        self.assertEqual(cli.ACCT_LAUNCHER, Path(cli.__file__).resolve().parent.parent / "acct")
+        self.assertTrue(cli.ACCT_LAUNCHER.is_file())
+
+    def test_the_path_to_the_launcher_is_quoted(self):
+        cmux = FakeSplitCmux()
+        with mock.patch.object(cli, "ACCT_LAUNCHER", Path("/tmp/my tools/it's/acct")):
+            self.ok(isatty=lambda: False, environ={"CMUX_SURFACE_ID": SURFACE}, cmux=cmux)
+        command = cmux.splits[0][1]
+        self.assertEqual(shlex.split(command.rsplit("; exit", 1)[0]), ["/tmp/my tools/it's/acct"])
+
+    def test_a_split_that_cannot_open_falls_back_to_the_status(self):
+        cmux = FakeSplitCmux(opens=False)
+        self.assertEqual(self.ok(isatty=lambda: False, environ={"CMUX_SURFACE_ID": SURFACE}, cmux=cmux), STATUS)
+        self.assertEqual(len(cmux.splits), 1)
+
+    def test_without_a_terminal_and_without_a_pane_the_status_prints(self):
+        cmux = FakeSplitCmux()
+        self.assertEqual(self.ok(isatty=lambda: False, environ={}, cmux=cmux), STATUS)
+        self.assertEqual(self.ok(isatty=lambda: False, environ={"CMUX_SURFACE_ID": ""}, cmux=cmux), STATUS)
+        self.assertEqual(cmux.splits, [])
+
+    def test_an_invalid_surface_id_never_reaches_cmux_and_the_status_prints(self):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        for bad in (" ", "-x", "--focus", SURFACE + " ", "surface:", "pane:1", SURFACE + "\n"):
+            cmux = panes.Cmux(bin="/fake/cmux", run=run)
+            self.assertEqual(self.ok(isatty=lambda: False, environ={"CMUX_SURFACE_ID": bad}, cmux=cmux), STATUS, bad)
+        self.assertEqual(calls, [])
+
+    def test_a_valid_surface_goes_to_cmux_as_a_split_below_it(self):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        cmux = panes.Cmux(bin="/fake/cmux", run=run)
+        self.ok(isatty=lambda: False, environ={"CMUX_SURFACE_ID": SURFACE}, cmux=cmux)
+        self.assertEqual(calls, [["/fake/cmux", "new-split", "down", "--surface", SURFACE, "--focus", "true",
+                                  "--command", shlex.quote(str(cli.ACCT_LAUNCHER)) + "; exit"]])
+
+    def test_the_environment_is_the_processs_own_by_default(self):
+        cmux = FakeSplitCmux()
+        with mock.patch.dict(os.environ, {"CMUX_SURFACE_ID": SURFACE}):
+            out = self.ok(isatty=lambda: False, cmux=cmux)
+        self.assertEqual(out, "account picker opened in the split below\n")
+        self.assertEqual([s[0] for s in cmux.splits], [SURFACE])
+
+    def test_by_default_a_terminal_means_stdin_and_the_output_both_are_one(self):
+        run = self.picker_run()
+
+        def main_with(stdin, out):
+            with mock.patch.dict(os.environ):
+                os.environ.pop("CMUX_SURFACE_ID", None)
+                with mock.patch.object(cli.sys, "stdin", stdin):
+                    return cli.main([], out=out, err=io.StringIO(), paths=self.p, keychain=self.kc,
+                                    cmux=FakeSplitCmux(), now=lambda: NOW)
+
+        # A buffer is not a terminal: the status is printed, whatever stdin is.
+        out = io.StringIO()
+        self.assertEqual(main_with(FakeTerminal(True), out), 0)
+        self.assertEqual(out.getvalue(), STATUS)
+        run.assert_not_called()
+        # Output on a terminal but input from a pipe: the status again.
+        out = FakeTerminal(True)
+        self.assertEqual(main_with(FakeTerminal(False), out), 0)
+        self.assertEqual(out.text, STATUS)
+        run.assert_not_called()
+        # Both on a terminal: the picker.
+        out = FakeTerminal(True)
+        self.assertEqual(main_with(FakeTerminal(True), out), 0)
+        self.assertEqual(out.text, "")
+        run.assert_called_once()
+
+    def test_a_stream_that_cannot_say_is_not_a_terminal(self):
+        closed = io.StringIO()
+        closed.close()
+        self.assertFalse(cli._is_terminal(closed))
+        self.assertFalse(cli._is_terminal(None))
+        self.assertFalse(cli._is_terminal(object()))
+        self.assertFalse(cli._is_terminal(io.StringIO()))
+        self.assertTrue(cli._is_terminal(FakeTerminal(True)))
+        self.assertFalse(cli._is_terminal(FakeTerminal(False)))
 
 
 class UsageTests(CliTestCase):

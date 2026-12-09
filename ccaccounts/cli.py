@@ -12,11 +12,14 @@ No line printed here carries a token: values from the keychain are never printed
 come from fixed messages (see `swap.SwapError`, `keychain.KeychainError`, `signin.SignInError`).
 """
 import contextlib
+import os
 import re
+import shlex
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from ccaccounts import panes, readings, signin, store, swap, watcher
 from ccaccounts.keychain import KeychainError, SecurityKeychain
@@ -31,6 +34,7 @@ WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 RELOGIN_NOTES = ("relogin", "login7", "login2")      # State.notified kinds: "<kind>:<name>:<login end>"
 NAMED_NOTES = RELOGIN_NOTES + ("locked-limit", "paid-usage", "can-spend", "retry-since", "retry-told")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+ACCT_LAUNCHER = Path(__file__).resolve().parent.parent / "acct"      # what the split below a Claude pane runs
 
 
 class CliError(Exception):
@@ -474,7 +478,8 @@ def _tick(ctx: Ctx, args: List[str]) -> int:
 
 def _help(ctx: Ctx, args: List[str]) -> int:
     _args(args, 0)
-    ctx.say("acct - switch Claude Code between accounts; with no command it shows the status")
+    ctx.say("acct - switch Claude Code between accounts; with no command it opens the account picker "
+            "(the status when not on a terminal)")
     ctx.say("")
     width = max(len(command.usage) for command in COMMANDS.values())
     for command in COMMANDS.values():
@@ -503,9 +508,35 @@ COMMANDS: Dict[str, Command] = {
 }
 
 
-def _dispatch(ctx: Ctx, argv: List[str]) -> int:
+def _is_terminal(stream: Any) -> bool:
+    """True when `stream` says it is a terminal; a closed, missing or odd stream is not one."""
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _no_arguments(ctx: Ctx, isatty: Callable[[], bool], environ: Mapping[str, str]) -> int:
+    """`acct` alone. On a terminal: the picker. Not on one but in a cmux pane (`! acct` inside Claude Code,
+    whose output is a pipe): the picker in a split below that pane. Anywhere else: the status."""
+    if isatty():
+        from ccaccounts import picker                 # here: ordinary commands (the watcher) never load curses
+
+        def runner(argv: List[str], out: Any, err: Any) -> int:
+            return main(argv, out, err, paths=ctx.p, keychain=ctx.kc, cmux=ctx.cmux, now=ctx.now,
+                        sign_in=ctx.sign_in, sleep=ctx.sleep)
+
+        return picker.run(ctx.p, ctx.kc, runner=runner, now=ctx.now)
+    surface = environ.get("CMUX_SURFACE_ID", "")
+    if surface and ctx.cmux.split_below(surface, shlex.quote(str(ACCT_LAUNCHER)) + "; exit"):
+        ctx.say("account picker opened in the split below")
+        return 0
+    return _status(ctx, [])
+
+
+def _dispatch(ctx: Ctx, argv: List[str], isatty: Callable[[], bool], environ: Mapping[str, str]) -> int:
     if not argv:
-        return _status(ctx, [])                       # the picker (Task 11) takes this case over
+        return _no_arguments(ctx, isatty, environ)
     name = "help" if argv[0] in ("-h", "--help") else argv[0]
     command = COMMANDS.get(name)
     if command is None:
@@ -542,10 +573,13 @@ def _error_line(error: BaseException) -> str:
 
 def main(argv: List[str], out=None, err=None, *, paths: Optional[Paths] = None, keychain=None, cmux=None,
          now: Optional[Callable[[], float]] = None, sign_in: Optional[Callable] = None,
-         sleep: Optional[Callable] = None) -> int:
+         sleep: Optional[Callable] = None, isatty: Optional[Callable[[], bool]] = None,
+         environ: Optional[Mapping[str, str]] = None) -> int:
     """Run one command. The keyword arguments are the seams: tests pass temporary `Paths`, a fake
     keychain, a stand-in for cmux, a fixed clock (a function returning epoch seconds), a stub sign-in
-    `(p, kc, claude_bin, email, sso) -> (login, identity)` and a `sleep` that does not wait."""
+    `(p, kc, claude_bin, email, sso) -> (login, identity)` and a `sleep` that does not wait.
+    Only `acct` with no arguments looks at the last two: `isatty() -> bool` (by default: stdin and `out`
+    both are terminals) and `environ` (by default the process environment)."""
     out = sys.stdout if out is None else out
     err = sys.stderr if err is None else err
     try:
@@ -558,7 +592,9 @@ def main(argv: List[str], out=None, err=None, *, paths: Optional[Paths] = None, 
             sleep=time.sleep if sleep is None else sleep,
             out=out,
         )
-        return _dispatch(ctx, list(argv))
+        return _dispatch(ctx, list(argv),
+                         (lambda: _is_terminal(sys.stdin) and _is_terminal(out)) if isatty is None else isatty,
+                         os.environ if environ is None else environ)
     except (Exception, KeyboardInterrupt) as error:
         print(" ".join(_CONTROL.sub(" ", _error_line(error)).split()), file=err)
         return 1

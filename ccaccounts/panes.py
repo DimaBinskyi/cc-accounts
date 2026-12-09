@@ -84,6 +84,18 @@ class Cmux:
     def notify(self, title: str, body: str) -> bool:
         return self._call(["notify", "--title", title, "--body", body]) is not None
 
+    def split_below(self, surface: str, command: str) -> bool:
+        """Opens a new pane below `surface`, focuses it and runs `command` there (the account picker).
+        Refuses (False, cmux not called) a `surface` that is not a UUID or a `surface:<n>` ref, because
+        cmux would then split the pane the person is looking at, and a `command` that is empty or holds a
+        control character: a newline would end the command line early."""
+        if not _is_surface(surface) or not isinstance(command, str) or command == "":
+            return False
+        if any(ord(c) < 32 or ord(c) == 127 for c in command):
+            return False
+        return self._call(["new-split", "down", "--surface", surface, "--focus", "true",
+                           "--command", command]) is not None
+
 
 def _last_prompt(lines: List[str]) -> Optional[int]:
     """Index of the last line that starts with `❯`: the input box. Earlier ones

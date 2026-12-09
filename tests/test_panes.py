@@ -274,6 +274,42 @@ class CmuxCallTests(unittest.TestCase):
             self.assertTrue(cmux.send_key(surface, "enter"), surface)
             self.assertEqual([c[3] for c in run.calls], [surface] * 3, surface)  # passed through unchanged
 
+    def test_split_below_argv_and_the_usual_call_settings(self):
+        cmux, run = _cmux()
+        with mock.patch.dict(os.environ, {"CMUX_QUIET": "0"}):
+            self.assertTrue(cmux.split_below(SURFACE, "'/repo/acct'; exit"))
+        self.assertEqual(run.calls, [["/fake/cmux", "new-split", "down", "--surface", SURFACE, "--focus", "true",
+                                      "--command", "'/repo/acct'; exit"]])
+        self.assertEqual(run.kwargs[0]["env"]["CMUX_QUIET"], "1")
+        self.assertEqual(run.kwargs[0]["timeout"], 20)
+
+    def test_split_below_accepts_a_surface_ref(self):
+        cmux, run = _cmux()
+        self.assertTrue(cmux.split_below("surface:7", "acct; exit"))
+        self.assertEqual(run.calls[0][4], "surface:7")
+
+    def test_split_below_refuses_a_surface_that_is_not_an_address(self):
+        # Without --surface cmux splits the FOCUSED pane, so an empty or odd value must never get through.
+        cmux, run = _cmux()
+        for surface in ("", " ", "-x", "--focus", SURFACE + " ", SURFACE + "\n", SURFACE[:-1], "surface:",
+                        "surface:abc", "pane:1", None):
+            self.assertFalse(cmux.split_below(surface, "acct; exit"), repr(surface))
+        self.assertEqual(run.calls, [])
+
+    def test_split_below_refuses_a_command_with_a_newline_or_other_control_character(self):
+        cmux, run = _cmux()
+        for command in ("acct; exit\n", "\nacct", "acct\nrm x", "acct\r", "a\r\nb", "acct\x00", "\x1b[A", "a\tb",
+                        "\x7f", "", None):
+            self.assertFalse(cmux.split_below(SURFACE, command), repr(command))
+        self.assertEqual(run.calls, [])
+
+    def test_split_below_is_false_when_cmux_fails_and_never_raises(self):
+        cmux, run = _cmux(fail={"new-split"})
+        self.assertFalse(cmux.split_below(SURFACE, "acct; exit"))
+        for error in (subprocess.TimeoutExpired(["cmux"], 20), FileNotFoundError("cmux"), ValueError("nul")):
+            cmux, run = _cmux(raises=error)
+            self.assertFalse(cmux.split_below(SURFACE, "acct; exit"), repr(error))
+
     def test_send_key_rejects_other_keys(self):
         cmux, run = _cmux()
         for key in ("down", "up", "tab", "Enter", "ENTER", "ctrl+c", "", "enter ", "enter\n", "escape enter"):

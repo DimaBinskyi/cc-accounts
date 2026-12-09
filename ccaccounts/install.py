@@ -149,17 +149,17 @@ def _expires(login: dict) -> float:
 
 
 def _parked_is_newer(kc, s: store.Settings, login: dict) -> bool:
-    """Whether `login` belongs to an account that is already known and whose parked login (it must hold a
-    refresh token) does not end before it. Renewing a login changes both tokens and kills the old refresh
-    token, so a spike copy that is not newer than the parked one is a dead login: it must not replace it.
-    A parked item that is missing or holds no usable login does not count. A keychain error is raised."""
+    """Whether `login` belongs to an account that is already known and whose parked login (usable as a
+    switch needs it: `swap.usable_parked`) does not end before it. Renewing a login changes both tokens and
+    kills the old refresh token, so a spike copy that is not newer than the parked one is a dead login: it
+    must not replace it. A parked item that is missing or not usable does not count. A keychain error is
+    raised."""
     uuid = login.get("accountUuid")
     if not (isinstance(uuid, str) and uuid and login.get("refreshToken")
             and any(a.uuid == uuid for a in s.accounts)):
         return False
     item = kc.read(PARK_SERVICE, uuid)
-    parked = item.get("claudeAiOauth") if isinstance(item, dict) else None
-    return isinstance(parked, dict) and bool(parked.get("refreshToken")) and _expires(parked) >= _expires(login)
+    return swap.usable_parked(item, uuid) and _expires(item["claudeAiOauth"]) >= _expires(login)
 
 
 def _delete_spike(kc, name: str) -> Optional[str]:
@@ -197,6 +197,11 @@ def _migrate_one(p: Paths, kc, s: store.Settings, name: str) -> Tuple[str, str]:
                              "the spike item was left in place"
     except (KeychainError, ValueError) as error:
         return "failed", "not migrated, %s; the spike item was left in place" % _clean(str(error))
+    try:
+        store.save_settings(p, s)       # the settings name the account before its only other copy goes
+    except OSError as error:
+        return "failed", "parked as %s, but the settings could not be saved (%s); the spike item was left " \
+                         "in place" % (account.email, _why(error))
     trouble = _delete_spike(kc, name)
     if trouble:
         return "failed", "parked as %s, but the spike item could not be deleted: %s" % (account.email, trouble)

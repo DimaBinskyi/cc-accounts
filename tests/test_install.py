@@ -541,6 +541,39 @@ class MigrationTests(InstallTestCase):
                 self.ok()
                 self.assertEqual(self.parked(KZ)["claudeAiOauth"]["accessToken"], SECRET + "access-kz-spike")
 
+    def test_a_parked_item_a_switch_could_not_use_is_replaced_from_the_spike(self):
+        later = dict(login(KZ, "kz-parked"), expiresAt=2000)          # ends after the spike copy
+        no_account = {k: v for k, v in later.items() if k != "accountUuid"}
+        for label, broken in (("no account id", {"claudeAiOauth": no_account, "oauthAccount": KZ_ID}),
+                              ("another account id", {"claudeAiOauth": dict(later, accountUuid=PERS),
+                                                      "oauthAccount": KZ_ID}),
+                              ("no identity", {"claudeAiOauth": later}),
+                              ("identity of another account", {"claudeAiOauth": later, "oauthAccount": PERS_ID})):
+            with self.subTest(label):
+                self.known_kz(parked_expires=2000, spike_expires=1000)
+                self.kc.items[(PARK_SERVICE, KZ)] = dict(broken)
+                code, lines = self.go()
+                self.assertEqual(code, 0, label)
+                self.assertEqual(self.parked(KZ)["claudeAiOauth"]["accessToken"], SECRET + "access-kz-spike")
+                self.assertEqual(self.parked(KZ)["oauthAccount"], KZ_ID)
+                self.assertNotIn("     " + self.NEWER_NOTE, lines)
+
+    def test_the_settings_name_a_migrated_account_before_its_spike_item_is_deleted(self):
+        del self.kc.items[LIVE]
+        on_disk = {}
+        original_delete = self.kc.delete
+
+        def delete_then_hard_stop(service, account):
+            on_disk[account] = self.names()
+            if account == "pers":
+                raise RuntimeError("hard stop")   # nothing in the installer catches this
+            original_delete(service, account)
+        self.kc.delete = delete_then_hard_stop
+        with self.assertRaises(RuntimeError):
+            self.go()
+        self.assertEqual(on_disk, {"kz": ["kz"], "pers": ["kz", "pers"]})
+        self.assertEqual(self.names(), ["kz", "pers"])
+
     def test_a_missing_or_odd_end_counts_as_zero(self):
         before = self.known_kz(parked_expires=500, spike_expires=None)           # the spike has no end: 0 < 500
         self.assertEqual(self.go()[0], 0)

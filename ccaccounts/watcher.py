@@ -31,6 +31,7 @@ Keys of `State.notified` (value: epoch seconds when set). "Once" always means on
                                         longer can or is no longer active
     retry-since:<name>, retry-told:<name>   first retryable failure of the switch to <name>, and the
                                         "keeps failing" notice; dropped when no retry is pending
+    retry-said:<name>:<message>         that retry was logged (once per episode and message)
     all-out                             "All accounts are out" told; dropped when one is back
     cont:<session_id>:<at>              that stall was queued for `continue` or reported; pruned after 24 h
 """
@@ -272,13 +273,16 @@ class _Tick:
     def run(self) -> List[str]:
         self.check_version()                       # 1
         try:
-            self.adopt()                           # 2
+            live = self.kc.read(LIVE_SERVICE, self.p.user)
+            self.adopt(live)                       # 2
         except KeychainError as error:
             # We do not know who is signed in: nothing else is safe to do.
             self.say("keychain: %s; rest of the tick skipped" % error)
             self.save()
             return self.lines
-        ends = self.check_logins()                 # 3
+        parked = swap.read_parked(self.kc, self.s)
+        self.park_renewed(live, parked)            # 2
+        ends = self.check_logins(parked)           # 3
         seen = _look(self.p, self.s, self.now)
         self.mark_walls(seen)                      # 4
         self.decide_and_act(seen)                  # 5
@@ -391,9 +395,9 @@ class _Tick:
 
     # --- 2: a login made by hand ---------------------------------------------------------
 
-    def adopt(self) -> None:
+    def adopt(self, live) -> None:
         previous = self.st.active
-        adopted = swap.adopt_live(self.p, self.kc, self.s, self.st, self.now)
+        adopted = swap.adopt_live(self.p, self.kc, self.s, self.st, self.now, live=live)
         if adopted is None:
             return
         kind, name = adopted.split(":", 1)
@@ -414,10 +418,24 @@ class _Tick:
         if kind == "added":
             self.notify("New account %s added last" % name)
 
+    def park_renewed(self, live, parked: Dict[str, object]) -> None:
+        """Claude Code renewed the login of the account in use: the parked copy is dead, park the new one."""
+        account = self.account(self.st.active)
+        if account is None:
+            return
+        try:
+            renewed = swap.park_renewed(self.p, self.kc, self.s, account, live, parked.get(account.uuid))
+        except (KeychainError, ValueError) as error:
+            self.say("the renewed login of %s could not be parked: %s" % (account.name, error))
+            return
+        if renewed:
+            parked[account.uuid] = {"claudeAiOauth": live["claudeAiOauth"]}   # what is parked now
+            self.say("parked the renewed login of %s" % account.name)
+
     # --- 3: when logins end --------------------------------------------------------------
 
-    def check_logins(self) -> Dict[str, int]:
-        ends = swap.login_ends(self.kc, self.s)
+    def check_logins(self, parked: Optional[Dict[str, object]] = None) -> Dict[str, int]:
+        ends = swap.login_ends(self.kc, self.s, parked)
         st = self.st
         for a in self.s.accounts:
             end = ends.get(a.name)
@@ -525,8 +543,9 @@ class _Tick:
         target, previous = action.target, self.st.active
         had_all_out = "all-out" in self.st.notified
         try:
+            # Paid usage is as urgent as a wall: every request may spend money.
             result = swap.switch_to(self.p, self.kc, self.s, self.st, target, action.reason, self.now,
-                                    at_wall=(action.reason == "wall"), sleep=self.sleep)
+                                    at_wall=(action.reason in ("wall", "paid-usage")), sleep=self.sleep)
         except swap.SwapError as error:
             if error.retry:
                 self.retry_later(target, str(error))
@@ -553,15 +572,18 @@ class _Tick:
 
     def retry_later(self, target: str, message: str) -> None:
         since = self.st.notified.setdefault("retry-since:" + target, self.now)
-        self.say("switch to %s not done, trying again: %s" % (target, message))
+        said = "retry-said:%s:%s" % (target, message)
+        if said not in self.st.notified:            # once per episode and reason, not every tick
+            self.st.notified[said] = self.now
+            self.say("switch to %s not done, trying again: %s" % (target, message))
         if self.now - since >= RETRY_NOTICE_AFTER:
             self.notify_once("retry-told:" + target, "Switching to %s keeps failing: %s" % (target, message))
 
     def forget_retries(self, keep: Optional[str]) -> None:
         """Retry keys live only while the switch to that same target keeps failing with retry."""
         for key in list(self.st.notified):
-            for prefix in ("retry-since:", "retry-told:"):
-                if key.startswith(prefix) and key[len(prefix):] != keep:
+            for prefix in ("retry-since:", "retry-told:", "retry-said:"):
+                if key.startswith(prefix) and key[len(prefix):].split(":", 1)[0] != keep:
                     del self.st.notified[key]
 
     def switch_failed(self, target: str, message: str) -> None:

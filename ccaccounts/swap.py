@@ -192,7 +192,8 @@ def _set_identity(p: Paths, identity: Any) -> None:
     try:
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+            # ASCII escapes: a lone surrogate the file may hold is written back as it was read.
+            json.dump(data, f, indent=2, ensure_ascii=True)
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, mode)
@@ -239,16 +240,34 @@ def _read_live(p: Paths, kc) -> dict:
     return live
 
 
-def _restore(p: Paths, kc, live: dict, previous_login: dict, identity_back: Any, sleep) -> bool:
+def _keep_renewed(kc, current: Any, previous_login: dict, written: dict, identity: Optional[dict]) -> bool:
+    """Before the previous login goes back: when the live item now holds another login of the account
+    this swap wrote (a session renewed it, which ends the one written), park it under that account.
+    Returns False only when such a login was there and could not be parked."""
+    login = _login_of(current)
+    if (login is None or login == written or login == previous_login or not _parkable(login)
+            or login.get("accountUuid") != written.get("accountUuid")):
+        return True
+    try:
+        _write_parked(kc, login, identity if _matches(identity, login) else None)
+    except Exception:
+        return False
+    return True
+
+
+def _restore(p: Paths, kc, live: dict, previous_login: dict, identity_back: Any, sleep,
+             written: dict, written_identity: Optional[dict]) -> Tuple[bool, bool]:
     """Step 11: put the previous login back into the live item and, unless `identity_back` is
     _UNTOUCHED, that identity into .claude.json (the rest of the file stays as other programs left
-    it). Returns whether everything was put back."""
-    restored = True
+    it). A login of the new account renewed in the meantime is parked first (`_keep_renewed`).
+    Returns (everything was put back, the renewed login was kept or there was none)."""
+    restored = kept = True
     try:
         try:
             current = kc.read(LIVE_SERVICE, p.user)
         except KeychainError:
             current = None
+        kept = _keep_renewed(kc, current, previous_login, written, written_identity)
         item = dict(current if isinstance(current, dict) else live)
         item["claudeAiOauth"] = previous_login
         kc.write(LIVE_SERVICE, p.user, item)
@@ -260,11 +279,23 @@ def _restore(p: Paths, kc, live: dict, previous_login: dict, identity_back: Any,
             _set_identity(p, identity_back)
         except Exception:
             restored = False
-    return restored
+    return restored, kept
 
 
 _RESTORE_FAILED = ("the switch failed and restoring the previous login also failed: Claude Code may be "
                    "signed in to the wrong account or to none")
+_RENEWAL_LOST = ("; the login Claude Code renewed for the new account meanwhile could not be parked: "
+                 "sign that account in again (acct login)")
+
+
+def _restore_or_raise(p: Paths, kc, live: dict, previous_login: dict, identity_back: Any, sleep,
+                      written: dict, written_identity: Optional[dict], message: str) -> SwapError:
+    """Run `_restore`; raise SwapError when it failed, else return the SwapError(message) to raise."""
+    restored, kept = _restore(p, kc, live, previous_login, identity_back, sleep, written, written_identity)
+    suffix = "" if kept else _RENEWAL_LOST
+    if not restored:
+        raise SwapError(_RESTORE_FAILED + suffix, retry=False) from None
+    return SwapError(message + suffix, retry=False)
 
 
 def write_live(p: Paths, kc, login: dict, identity: Optional[dict], sleep=time.sleep, *,
@@ -292,23 +323,21 @@ def write_live(p: Paths, kc, login: dict, identity: Optional[dict], sleep=time.s
     try:
         kc.write(LIVE_SERVICE, p.user, item)                                       # step 9
     except Exception:
-        if not _restore(p, kc, live, previous_login, _UNTOUCHED, sleep):
-            raise SwapError(_RESTORE_FAILED, retry=False) from None
-        raise SwapError("Claude Code's keychain item could not be written; the previous login is back "
-                        "in place", retry=False) from None
+        raise _restore_or_raise(p, kc, live, previous_login, _UNTOUCHED, sleep, login, identity,
+                                "Claude Code's keychain item could not be written; the previous login is "
+                                "back in place") from None
     if identity is None:
         return
     try:
         _put_identity(p, identity, stamp, sleep)                                   # step 10
     except _IdentityFailed as failure:
         identity_back = previous_identity if failure.written else _UNTOUCHED
-        if not _restore(p, kc, live, previous_login, identity_back, sleep):
-            raise SwapError(_RESTORE_FAILED, retry=False) from None
         if failure.kept_out:
-            raise SwapError("the new identity did not stay in .claude.json; the previous login and identity "
-                            "are back in place", retry=False) from None
-        raise SwapError("the new identity could not be written to .claude.json; the previous login is back "
-                        "in place", retry=False) from None
+            message = "the new identity did not stay in .claude.json; the previous login and identity are back in place"
+        else:
+            message = "the new identity could not be written to .claude.json; the previous login is back in place"
+        raise _restore_or_raise(p, kc, live, previous_login, identity_back, sleep, login, identity,
+                                message) from None
 
 
 # --------------------------------------------------------------------------- parking
@@ -330,6 +359,17 @@ def _label_for(subscription: Any) -> str:
     return LABELS.get(text, text.capitalize())
 
 
+def _write_parked(kc, login: dict, identity: Optional[dict]) -> None:
+    """Park `login` under its account with `identity`, or, when None, the identity already parked
+    (when it belongs to the login). Raises KeychainError."""
+    uuid = login["accountUuid"]
+    if identity is None:
+        old = kc.read(PARK_SERVICE, uuid)
+        old_identity = old.get("oauthAccount") if isinstance(old, dict) else None
+        identity = old_identity if _matches(old_identity, login) else None
+    kc.write(PARK_SERVICE, uuid, {"claudeAiOauth": login, "oauthAccount": identity, "parkedAt": _parked_at()})
+
+
 def park(p: Paths, kc, s: Settings, login: dict, identity: Optional[dict],
          name: Optional[str] = None, label: Optional[str] = None) -> Account:
     """Add or refresh a parked login. `login` must be a login that was just read successfully.
@@ -346,11 +386,7 @@ def park(p: Paths, kc, s: Settings, login: dict, identity: Optional[dict],
     uuid = login["accountUuid"]
     known = _owner(s, login)
     if known is not None:
-        if identity is None:
-            old = kc.read(PARK_SERVICE, uuid)
-            old_identity = old.get("oauthAccount") if isinstance(old, dict) else None
-            identity = old_identity if _matches(old_identity, login) else None
-        kc.write(PARK_SERVICE, uuid, {"claudeAiOauth": login, "oauthAccount": identity, "parkedAt": _parked_at()})
+        _write_parked(kc, login, identity)
         return known
     if identity is None:
         raise ValueError("a new account needs its identity (oauthAccount)")
@@ -379,6 +415,13 @@ def _park_live(p: Paths, kc, s: Settings, login: dict, identity: Optional[dict],
 
 # --------------------------------------------------------------------------- switch_to
 
+def usable_parked(item: Any, uuid: str) -> bool:
+    """Whether a parked item holds what a switch to its account needs (step 1): a login with a refresh
+    token and `uuid` as its account id, and the identity of that same account."""
+    login = _login_of(item)
+    return _parkable(login) and login["accountUuid"] == uuid and _matches(item.get("oauthAccount"), login)
+
+
 def _parked_for_switch(kc, target: Account) -> Tuple[dict, dict]:
     """Step 1: the target's parked login and identity, refused unless both are usable."""
     try:
@@ -397,15 +440,35 @@ def _parked_for_switch(kc, target: Account) -> Tuple[dict, dict]:
     return login, identity
 
 
-def _wait_for_renewal(p: Paths, sleep) -> None:
-    """Step 5: wait while Claude Code holds its renewal lock; still held after 20 s: retry later."""
-    lock = p.claude_dir / REFRESH_LOCK
+_RENEWING = "Claude Code is renewing its login; try again later"
+
+
+def _renewing(p: Paths) -> bool:
+    return (p.claude_dir / REFRESH_LOCK).exists()
+
+
+def _wait_for_renewal(p: Paths, sleep) -> bool:
+    """Step 5: wait while Claude Code holds its renewal lock; still held after 20 s: retry later.
+    Returns whether the lock was there at all."""
     steps = 0
-    while lock.exists():
+    while _renewing(p):
         if steps >= REFRESH_WAIT_STEPS:
-            raise SwapError("Claude Code is renewing its login; try again later", retry=True)
+            raise SwapError(_RENEWING, retry=True)
         sleep(REFRESH_WAIT_STEP)
         steps += 1
+    return steps > 0
+
+
+def _due_for_renewal(login: dict, now: int, lock_seen: bool) -> bool:
+    """Step 6: whether the live access token is about to be renewed, so parking it now would park a
+    login that is replaced a moment later. An unknown end counts as due; a token that has already
+    ended is due only while Claude Code was seen renewing it (an idle session renews only when used)."""
+    expires_ms = _whole(login.get("expiresAt"))
+    if expires_ms is None or expires_ms <= 0:
+        return True
+    if expires_ms <= now * 1000:
+        return lock_seen
+    return expires_ms - now * 1000 < RENEWAL_MARGIN * 1000
 
 
 def _record(p: Paths, st: State, source: str, target: Account, reason: str, now: int) -> dict:
@@ -443,9 +506,8 @@ def switch_to(p: Paths, kc, s: Settings, st: State, name: str, reason: str, now:
         if source is None:
             raise SwapError("the signed-in login belongs to an account this tool does not know; run adopt first",
                             retry=False)
-        _wait_for_renewal(p, sleep)                                                # step 5
-        expires_ms = _whole(live_login.get("expiresAt")) or 0
-        if not at_wall and expires_ms - now * 1000 < RENEWAL_MARGIN * 1000:        # step 6
+        lock_seen = _wait_for_renewal(p, sleep)                                    # step 5
+        if not at_wall and _due_for_renewal(live_login, now, lock_seen):          # step 6
             raise SwapError("the signed-in login of %s is due for renewal; try again once Claude Code has "
                             "renewed it" % source.name, retry=True)
         _park_live(p, kc, s, live_login, live_identity, source.name)               # step 7
@@ -455,6 +517,8 @@ def switch_to(p: Paths, kc, s: Settings, st: State, name: str, reason: str, now:
             raise SwapError("Claude Code's keychain item could not be read; try again later", retry=True) from None
         if _login_of(again) != live_login or "keychainOverflow" in again:
             continue
+        if _renewing(p):                    # a renewal began after step 5: nothing written but the park
+            raise SwapError(_RENEWING, retry=True)
         write_live(p, kc, target_login, target_identity, sleep, live=again, now=now)   # steps 9-11
         return _record(p, st, source.name, target, reason, now)                    # step 12
     raise SwapError("the signed-in login kept changing; nothing was swapped, try again later", retry=True)
@@ -462,14 +526,17 @@ def switch_to(p: Paths, kc, s: Settings, st: State, name: str, reason: str, now:
 
 # --------------------------------------------------------------------------- adoption and checks
 
-def adopt_live(p: Paths, kc, s: Settings, st: State, now: int) -> Optional[str]:
+def adopt_live(p: Paths, kc, s: Settings, st: State, now: int, live: Any = _UNTOUCHED) -> Optional[str]:
     """Make the state follow the signed-in login, e.g. after a /login by hand. Returns None (nothing to
     do, or an unknown login whose identity is not in .claude.json yet), "known:<name>" (state now
     names that account) or "added:<name>" (parked as a new last account, now active). Either way a
     hand login is the owner's choice, so the state holds back as after `acct use`. Never swaps.
-    A KeychainError is raised as is."""
-    login = _login_of(kc.read(LIVE_SERVICE, p.user))
-    if not _parkable(login):
+    `live` is the live item as just read by the caller; left out, it is read here. A KeychainError
+    is raised as is."""
+    if live is _UNTOUCHED:
+        live = kc.read(LIVE_SERVICE, p.user)
+    login = _login_of(live)
+    if not _parkable(login) or "keychainOverflow" in live:
         return None
     active = next((a for a in s.accounts if a.name == st.active), None)
     if active is not None and active.uuid == login["accountUuid"]:
@@ -521,17 +588,44 @@ def storage_check(p: Paths, kc) -> List[str]:
     return problems
 
 
-def login_ends(kc, s: Settings) -> Dict[str, int]:
-    """When each account's parked login ends (epoch seconds). An account with no parked item, no
-    `refreshTokenExpiresAt`, or an item that cannot be read is left out."""
-    ends = {}
+def read_parked(kc, s: Settings) -> Dict[str, Any]:
+    """Each account's parked item by accountUuid (None when there is none); an item that cannot be
+    read is left out."""
+    items = {}
     for account in s.accounts:
         try:
-            item = kc.read(PARK_SERVICE, account.uuid)
+            items[account.uuid] = kc.read(PARK_SERVICE, account.uuid)
         except KeychainError:
             continue
-        login = _login_of(item)
+    return items
+
+
+def login_ends(kc, s: Settings, items: Optional[Dict[str, Any]] = None) -> Dict[str, int]:
+    """When each account's parked login ends (epoch seconds). An account with no parked item, no
+    `refreshTokenExpiresAt`, or an item that cannot be read is left out. `items` are the parked items
+    as `read_parked` gives them; left out, they are read here."""
+    if items is None:
+        items = read_parked(kc, s)
+    ends = {}
+    for account in s.accounts:
+        login = _login_of(items.get(account.uuid))
         ms = _whole(login.get("refreshTokenExpiresAt")) if login is not None else None
         if ms is not None:
             ends[account.name] = ms // 1000
     return ends
+
+
+def park_renewed(p: Paths, kc, s: Settings, account: Account, live: Any, parked_item: Any) -> bool:
+    """Keep the parked copy of the account in use current. When Claude Code renews a login, both its
+    tokens change and every older copy is dead; so when `live` (the live item) holds a login of
+    `account` that differs from the one in `parked_item` (its parked item), park the live one with the
+    identity already parked. Returns whether it parked. Raises ValueError (a login `park` refuses)
+    and KeychainError."""
+    login = _login_of(live)
+    if login is None or "keychainOverflow" in live or login.get("accountUuid") != account.uuid:
+        return False
+    if _login_of(parked_item) == login:
+        return False
+    old_identity = parked_item.get("oauthAccount") if isinstance(parked_item, dict) else None
+    park(p, kc, s, login, old_identity if _matches(old_identity, login) else None)
+    return True

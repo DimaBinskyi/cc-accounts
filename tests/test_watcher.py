@@ -1113,6 +1113,103 @@ class AdoptionTests(WatcherTestCase):
         self.assertEqual(self.cmux.notes(), [])
 
 
+class RenewalTests(WatcherTestCase):
+    """When Claude Code renews a login, both tokens change and every older copy is dead."""
+
+    def parked_login(self, uuid):
+        return self.kc.items[(PARK_SERVICE, uuid)]["claudeAiOauth"]
+
+    def test_a_renewal_of_the_account_in_use_is_parked_on_the_next_tick(self):
+        renewed = login(KZ, "kz-renewed")
+        self.kc.items[LIVE] = {"claudeAiOauth": renewed}
+        lines = self.tick(NOW)
+        self.assertTrue(self.parked_login(KZ) == renewed, "the renewed login was not parked")
+        self.assertEqual(self.kc.items[(PARK_SERVICE, KZ)]["oauthAccount"], KZ_ID)
+        self.assertIn("parked the renewed login of kz", lines)
+        self.assertEqual(self.cmux.notes(), [])
+        self.assertEqual(self.state().active, "kz")
+        self.assertEqual(self.switches(), [])
+        self.assertNoTokens("\n".join(lines))
+        self.kc.writes.clear()
+        self.assertNotIn("parked the renewed login of kz", self.tick(NOW + 5))
+        self.assertEqual(self.kc.writes, [])
+
+    def test_equal_logins_cause_no_keychain_write(self):
+        for at in (NOW, NOW + 5, NOW + 60):
+            self.tick(at)
+        self.assertEqual(self.kc.writes, [])
+
+    def test_the_parked_items_are_read_once_per_tick(self):
+        self.tick(NOW)
+        self.assertEqual(self.kc.reads.count((PARK_SERVICE, KZ)), 1)
+        self.assertEqual(self.kc.reads.count((PARK_SERVICE, PERS)), 1)
+        self.assertEqual(self.kc.reads.count(LIVE), 1)
+
+    def test_a_renewal_then_a_hand_login_to_another_account_keeps_the_renewed_tokens(self):
+        self.sign_in("pers")
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)       # no move back to kz: pers stays
+        renewed = login(PERS, "pers-renewed")
+        self.kc.items[LIVE] = {"claudeAiOauth": renewed}            # pers's session renewed its login
+        self.tick(NOW)
+        self.assertEqual(self.switches(), [])
+        self.kc.items[LIVE] = {"claudeAiOauth": login(KZ, "kz-hand")}   # then a /login to kz by hand
+        self.write_claude_json({"oauthAccount": KZ_ID})
+        self.tick(NOW + 5)
+        self.assertEqual(self.state().active, "kz")
+        self.assertTrue(self.parked_login(PERS) == renewed, "the renewed pers login was lost")
+
+    def test_a_login_park_refuses_is_a_log_line_and_the_tick_goes_on(self):
+        self.kc.items[LIVE] = {"claudeAiOauth": dict(login(KZ, "kz-renewed"), refreshToken="")}
+        lines = self.tick(NOW)
+        self.assertIn("the renewed login of kz could not be parked: "
+                      "a login without a refresh token or account id is never parked", lines)
+        self.assertEqual(self.cmux.notes(), [])
+        self.assertEqual(self.kc.writes, [])
+        self.assertIn("status bar accounts file updated", lines)
+
+    def test_a_keychain_error_while_parking_is_a_log_line_and_the_tick_goes_on(self):
+        self.kc.items[LIVE] = {"claudeAiOauth": login(KZ, "kz-renewed")}
+        self.kc.fail_next_write = True
+        lines = self.tick(NOW)
+        self.assertIn("the renewed login of kz could not be parked: "
+                      "writing keychain service 'cc-accounts' failed (simulated)", lines)
+        self.assertIn("status bar accounts file updated", lines)
+        self.assertIn("parked the renewed login of kz", self.tick(NOW + 5))
+
+    def test_an_ended_live_token_does_not_block_a_switch(self):
+        self.sign_in("pers")
+        self.kc.items[LIVE]["claudeAiOauth"]["expiresAt"] = (NOW - 3600) * 1000   # idle: never renewed
+        self.write_acct("kz@example.com", 5, RESET, 20, WEEK)
+        self.write_acct("pers@example.com", 30, RESET + 3000, 5, WEEK + 3000)
+        self.tick(NOW)
+        self.assertEqual((self.state().active, self.live_uuid()), ("kz", KZ))
+        self.assertEqual(self.state().last_switch["reason"], "back-when-free")
+        self.assertEqual(self.cmux.notes(), [])
+
+    def test_a_paid_usage_switch_does_not_wait_for_a_renewal(self):
+        self.kc.items[LIVE]["claudeAiOauth"]["expiresAt"] = (NOW + 300) * 1000      # due for renewal
+        self.write_claude_json({"oauthAccount": KZ_ID, "cachedExtraUsageDisabledReason": None})
+        self.tick(NOW)
+        self.assertEqual(self.live_uuid(), PERS)
+        self.assertEqual(self.state().last_switch["reason"], "paid-usage")
+
+    def test_a_retry_is_logged_once_per_episode(self):
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)       # an early move is due
+        (self.p.claude_dir / swap.REFRESH_LOCK).write_text("")
+        lines = []
+        for at in range(NOW, NOW + 120, 5):
+            lines += self.tick(at)
+        said = [l for l in lines if l.startswith("switch to pers not done")]
+        self.assertEqual(said, ["switch to pers not done, trying again: "
+                                "Claude Code is renewing its login; try again later"])
+        self.write_acct("kz@example.com", 50, RESET, 20, WEEK)       # no switch wanted: the episode ends
+        self.tick(NOW + 200)
+        self.assertFalse([k for k in self.state().notified if k.startswith("retry")])
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)
+        self.assertIn("switch to pers not done, trying again: Claude Code is renewing its login; try again later",
+                      self.tick(NOW + 205))
+
+
 class VersionTests(WatcherTestCase):
     def test_new_claude_version_passing_check(self):
         self.version = "2.1.400"

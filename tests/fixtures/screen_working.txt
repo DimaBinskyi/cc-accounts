@@ -1,0 +1,8 @@
+❯ some old message
+⏺ Reading the files
+✢ Pondering… (12s)
+──────────────────────────────────────────────
+❯ 
+──────────────────────────────────────────────
+  spike-session
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt

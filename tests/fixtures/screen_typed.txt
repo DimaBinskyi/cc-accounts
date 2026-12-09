@@ -1,0 +1,9 @@
+  Earlier output from the session
+❯ some old message
+⏺ DONE
+✻ Baked for 1m 4s · done 8:26 PM
+──────────────────────────────────────────────
+❯ half a sentence
+──────────────────────────────────────────────
+  spike-session
+  ⏵⏵ auto mode on (shift+tab to cycle)

@@ -1,0 +1,6 @@
+⏺ DONE
+
+❯ 1. Stop and wait for limit to reset
+  2. Don't continue automatically
+  3. Switch to usage credits
+  4. Upgrade your plan

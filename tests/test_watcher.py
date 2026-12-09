@@ -120,6 +120,7 @@ class FakeCmux:
         self.broken = broken
         self.calls = []
         self.panes = {}
+        self.on_enter = None     # called with the surface after an Enter was taken
 
     def add_pane(self, surface, text="", working=False, menu=False):
         self.panes[surface] = {"input": text, "working": working, "menu": menu}
@@ -151,6 +152,8 @@ class FakeCmux:
             return False
         if key == "enter":
             pane["input"] = ""
+            if self.on_enter:
+                self.on_enter(surface)
         return True
 
     def notify(self, title, body):
@@ -461,25 +464,154 @@ class SwitchTests(WatcherTestCase):
         self.tick(NOW + 35)
         self.assertEqual((self.state().continue_queue, self.cmux.pane_calls()), ([], []))
 
-    def test_a_newer_stall_of_the_same_session_does_not_count_for_the_queued_one(self):
+    def queued_earlier(self, transcript, at, due=NOW, tries=1):
+        """pers in use since NOW - 100 (chosen by hand); s1 already has a queue entry for its stop at `at`."""
+        self.sign_in("pers")
+        self.edit_state(lambda st: (
+            setattr(st, "last_switch", {"at": NOW - 100, "to": "pers"}),
+            setattr(st, "hold_back", True),
+            st.notified.update({"cont:s1:%d" % at: NOW - 100}),
+            st.continue_queue.append({"surface": SURF_A, "transcript": transcript, "session_id": "s1",
+                                      "at": at, "due": due, "tries": tries})))
+
+    def test_a_newer_stop_of_the_same_session_moves_the_entry_and_keeps_its_tries(self):
+        transcript = self.add_stalled("s1")                          # its stop now: STALL_AT
+        self.cmux.add_pane(SURF_A)
+        self.queued_earlier(transcript, STALL_AT - 500)
+        self.tick(NOW)
+        (entry,) = self.state().continue_queue
+        self.assertEqual((entry["at"], entry["tries"], entry["due"]), (STALL_AT, 2, NOW + 45))
+        self.assertIn("cont:s1:%d" % STALL_AT, self.state().notified)
+        self.assertEqual(self.cmux.entered(), [SURF_A])
+
+    def test_an_older_stop_than_the_queued_one_is_dropped_without_typing(self):
         transcript = self.add_stalled("s1")
         self.cmux.add_pane(SURF_A)
-        self.edit_state(lambda st: st.continue_queue.append(
-            {"surface": SURF_A, "transcript": transcript, "session_id": "s1", "at": STALL_AT - 500,
-             "due": NOW, "tries": 1}))
-        self.edit_state(lambda st: st.notified.update({"cont:s1:%d" % STALL_AT: NOW, "cont:s1:%d" % (STALL_AT - 500): NOW}))
-        self.sign_in("pers")
-        self.edit_state(lambda st: setattr(st, "last_switch", {"at": NOW - 100, "to": "pers"}))
+        self.queued_earlier(transcript, STALL_AT + 50)
         self.tick(NOW)
-        self.assertEqual((self.state().continue_queue, self.cmux.pane_calls()), ([], []))
+        self.assertEqual((self.state().continue_queue, self.cmux.pane_calls(), self.cmux.notes()), ([], [], []))
+
+    def test_continue_answered_by_a_new_limit_stop_is_tried_twice_then_told(self):
+        transcript = self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        clock = [NOW]
+        # Each Enter is answered at once by a new stop from kz, the account just left (rule 1: kz).
+        self.cmux.on_enter = lambda surface: self.append(
+            transcript, user_line(clock[0]), stall_line(clock[0] + 1, RESET))
+        for at in range(NOW, NOW + 301, 5):
+            clock[0] = at
+            self.tick(at)
+        self.assertEqual(self.cmux.entered(), [SURF_A, SURF_A])
+        self.assertEqual(self.cmux.notes(), ["A pane did not continue after two tries"])
+        self.assertEqual(self.state().continue_queue, [])
+        self.assertEqual(self.live_uuid(), PERS)
+
+    def test_a_session_with_an_entry_is_not_queued_again_by_stragglers_or_a_switch(self):
+        transcript = self.add_session("s1", [stall_line(STALL_AT, RESET + 7)])   # nobody's: a straggler
+        self.cmux.add_pane(SURF_A)
+        self.queued_earlier(transcript, STALL_AT - 500, due=NOW + 1000)
+        self.tick(NOW)
+        self.assertEqual([e["session_id"] for e in self.state().continue_queue], ["s1"])
+        self.assertNotIn("cont:s1:%d" % STALL_AT, self.state().notified)
+        self.add_session("s2", [stall_line(NOW + 1, RESET + 999)], surface=SURF_B)   # pers's own wall
+        self.tick(NOW + 5)
+        self.assertEqual(self.live_uuid(), KZ)
+        self.assertEqual(sorted(e["session_id"] for e in self.state().continue_queue), ["s1", "s2"])
 
     def test_session_gone_from_the_bar_is_dropped_without_typing(self):
         self.add_stalled("s1")
         self.cmux.add_pane(SURF_A)
         self.tick(NOW)
         (self.p.bar_dir / "sess" / "s1").unlink()
-        self.tick(NOW + 35)
+        lines = self.tick(NOW + 35)
+        self.assertEqual((self.state().continue_queue, self.cmux.pane_calls(), self.cmux.notes()), ([], [], []))
+        self.assertIn("session s1 has no current record; nothing typed", lines)
+
+    def test_session_superseded_in_its_pane_is_never_typed_into(self):
+        self.add_stalled("s1", surface=SURF_A)
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)
+        self.add_session("s2", [answer_line(NOW + 20)], surface=SURF_A, seen=NOW + 20)   # /clear, /resume, new claude
+        lines = self.tick(NOW + 35)
+        self.assertEqual((self.state().continue_queue, self.cmux.pane_calls(), self.cmux.notes()), ([], [], []))
+        self.assertIn("another session is in the pane of session s1 now; nothing typed", lines)
+
+    def test_superseded_session_is_not_queued_by_a_switch(self):
+        self.add_stalled("s1", surface=SURF_A, seen=NOW - 50)
+        self.add_session("s2", [answer_line(NOW - 3)], surface=SURF_A, seen=NOW)
+        self.add_stalled("s3", surface=SURF_B)
+        self.cmux.add_pane(SURF_A)
+        self.cmux.add_pane(SURF_B)
+        self.tick(NOW)
+        self.assertEqual(self.live_uuid(), PERS)                     # its stop still counts as kz's wall
+        self.assertEqual([e["session_id"] for e in self.state().continue_queue], ["s3"])
+        for later in (NOW + 35, NOW + 100):
+            self.tick(later)
+        self.assertEqual(set(self.cmux.entered()), {SURF_B})        # s3 twice (it stays stalled), A never
+        self.assertNotIn(("screen", SURF_A), self.cmux.calls)
+
+    def test_superseded_session_is_not_queued_as_a_straggler(self):
+        self.sign_in("pers")
+        self.edit_state(lambda st: setattr(st, "last_switch", {"at": NOW - 10, "to": "pers"}))
+        self.add_session("late", [stall_line(NOW - 5, RESET)], surface=SURF_B, seen=NOW - 4)
+        self.add_session("new", [answer_line(NOW - 1)], surface=SURF_B, seen=NOW)
+        self.cmux.add_pane(SURF_B)
+        self.tick(NOW)
+        self.assertEqual(self.state().continue_queue, [])
+        self.tick(NOW + 40)
         self.assertEqual((self.state().continue_queue, self.cmux.pane_calls()), ([], []))
+        self.assertEqual(self.state().out_until, {"kz": RESET})
+
+    def test_superseded_session_is_not_queued_after_its_reset(self):
+        self.add_stalled("s1", surface=SURF_A)
+        self.add_session("s2", [answer_line(NOW + 100)], surface=SURF_A, seen=NOW + 100)
+        self.cmux.add_pane(SURF_A)
+        self.tick(RESET + 60)
+        self.assertEqual(self.state().continue_queue, [])
+        self.tick(RESET + 95)
+        self.assertEqual((self.state().continue_queue, self.cmux.pane_calls()), ([], []))
+
+    def test_two_sessions_seen_at_the_same_time_in_one_pane_are_both_left_alone(self):
+        self.add_stalled("s1", surface=SURF_A, seen=NOW)
+        self.add_session("s2", [answer_line(NOW - 1)], surface=SURF_A, seen=NOW)   # which one is there: unknown
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)
+        self.assertEqual(self.live_uuid(), PERS)
+        self.assertEqual(self.state().continue_queue, [])
+        self.tick(NOW + 35)
+        self.assertEqual(self.cmux.pane_calls(), [])
+
+    def test_continue_is_held_while_the_account_in_use_is_out(self):
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)                                               # wall switch to pers
+        self.edit_state(lambda st: st.out_until.update({"pers": NOW + 45}))
+        self.tick(NOW + 35)
+        (entry,) = self.state().continue_queue
+        self.assertEqual((entry["tries"], entry["due"]), (0, NOW + 50))
+        self.write_acct("pers@example.com", 100, NOW + 60, 5, WEEK + 3000)   # a window at 100 %
+        self.tick(NOW + 50)
+        (entry,) = self.state().continue_queue
+        self.assertEqual((entry["tries"], entry["due"]), (0, NOW + 65))
+        self.assertEqual(self.cmux.entered(), [])
+        self.write_acct("pers@example.com", 10, RESET + 3000, 5, WEEK + 3000)
+        self.tick(NOW + 65)
+        self.assertEqual(self.cmux.entered(), [SURF_A])
+
+    def test_continue_is_held_while_the_account_in_use_can_spend(self):
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)                                               # wall switch to pers
+        self.edit_settings(lambda s: setattr(s, "auto", False))
+        self.write_claude_json({"oauthAccount": PERS_ID, "cachedExtraUsageDisabledReason": None})
+        lines = self.tick(NOW + 35)
+        (entry,) = self.state().continue_queue
+        self.assertEqual((entry["tries"], entry["due"]), (0, NOW + 50))
+        self.assertEqual(self.cmux.pane_calls(), [])
+        self.assertIn("continue for session s1 held: pers can spend paid credits", lines)
+        self.write_claude_json({"oauthAccount": PERS_ID, "cachedExtraUsageDisabledReason": "out_of_credits"})
+        self.tick(NOW + 50)
+        self.assertEqual(self.cmux.entered(), [SURF_A])
 
     def test_menu_that_stays_open_drops_and_notifies(self):
         self.add_stalled("s1")
@@ -538,8 +670,26 @@ class SwitchTests(WatcherTestCase):
     def test_stall_without_reset_time_is_out_one_hour(self):
         self.add_session("s1", [user_line(STALL_AT - 1, "go"), stall_line(STALL_AT, resets_at=None)])
         self.tick(NOW)
-        self.assertEqual(self.state().out_until, {"kz": NOW + 3600})
+        self.assertEqual(self.state().out_until, {"kz": STALL_AT + 3600})   # an hour from the stop
         self.assertEqual(self.live_uuid(), PERS)
+        for later in (NOW + 5, NOW + 600):
+            self.tick(later)
+        self.assertEqual(self.state().out_until, {"kz": STALL_AT + 3600})
+
+    def test_stall_without_reset_time_never_pushes_the_end_later(self):
+        self.edit_settings(lambda s: setattr(s, "lock", "kz"))      # stays on kz, the stop stays its own
+        self.add_session("s1", [stall_line(STALL_AT, resets_at=None)])
+        self.tick(NOW)
+        self.assertEqual(self.state().out_until, {"kz": STALL_AT + 3600})
+        state_file = self.p.home / store.STATE_FILE
+        mtime = os.stat(state_file).st_mtime_ns
+        for later in (NOW + 5, NOW + 60, NOW + 600):
+            self.assertEqual(self.tick(later), [])
+        self.assertEqual(os.stat(state_file).st_mtime_ns, mtime)   # quiet ticks do not rewrite it
+        self.assertEqual(self.state().out_until, {"kz": STALL_AT + 3600})
+        after = [self.tick(at) for at in (STALL_AT + 3600, STALL_AT + 3605, STALL_AT + 4000)]
+        self.assertEqual(sum(lines.count("back from a limit: kz") for lines in after), 1)
+        self.assertEqual(self.state().out_until, {})
 
     def test_old_stall_from_before_the_switch_does_not_trigger_again(self):
         self.add_stalled("s1")
@@ -688,6 +838,41 @@ class SwitchTests(WatcherTestCase):
         self.tick(RESET + 95)
         self.assertEqual(self.cmux.entered(), [SURF_A])
         self.assertEqual(self.live_uuid(), KZ)
+
+    def test_all_out_from_the_numbers_alone_then_back_once_and_out_again(self):
+        self.write_acct("kz@example.com", 100, NOW + 600, 20, WEEK)
+        self.write_acct("pers@example.com", 100, NOW + 900, 5, WEEK + 3000)
+        self.tick(NOW)
+        self.assertEqual(self.cmux.notes(), ["All accounts are out. First back: kz at %s" % hhmm(NOW + 600)])
+        self.tick(NOW + 600)                                         # kz's window rolled over; no out_until expired
+        self.tick(NOW + 605)
+        self.assertEqual(self.cmux.notes()[1:], ["kz is back"])
+        self.assertNotIn("all-out", self.state().notified)
+        self.assertEqual(self.live_uuid(), KZ)
+        self.write_acct("kz@example.com", 100, NOW + 5000, 20, WEEK)
+        self.tick(NOW + 700)
+        self.assertEqual(self.cmux.notes()[2:], ["All accounts are out. First back: pers at %s" % hhmm(NOW + 900)])
+
+    def test_hand_login_to_an_account_marked_out_is_not_bounced(self):
+        self.sign_in("pers")
+        self.write_acct("kz@example.com", 100, RESET, 100, WEEK)    # last seen at its limits
+        self.edit_state(lambda st: st.out_until.update({"kz": WEEK}))
+        self.kc.items[LIVE] = {"claudeAiOauth": login(KZ, "kz")}    # the owner signs in to kz by hand
+        self.write_claude_json({"oauthAccount": KZ_ID})
+        self.tick(NOW)
+        st = self.state()
+        self.assertEqual(st.active, "kz")
+        self.assertNotIn("kz", st.out_until)
+        self.assertFalse((self.p.bar_dir / "acct" / "kz@example.com").exists())
+        for later in (NOW + 5, NOW + 60, NOW + 700):
+            self.tick(later)
+        self.assertEqual(self.live_uuid(), KZ)
+        self.assertEqual(len(self.switches()), 1)                   # only the hand login
+        self.add_session("s1", [user_line(NOW + 800, "go"), stall_line(NOW + 801, WEEK)])   # really at its limit
+        self.tick(NOW + 805)
+        self.assertEqual(self.state().out_until.get("kz"), WEEK)
+        self.assertEqual(self.live_uuid(), PERS)
+        self.assertEqual(self.state().last_switch["reason"], "wall")
 
     def test_first_back_more_than_a_day_away_shows_the_weekday(self):
         self.write_acct("pers@example.com", 30, RESET, 100, NOW + 3 * DAY)
@@ -949,6 +1134,43 @@ class VersionTests(WatcherTestCase):
         self.assertEqual(self.cmux.notes(), [
             "Claude Code updated: automatic switching is off (.claude.json has no oauthAccount.accountUuid)"])
         self.assertEqual(self.live_uuid(), KZ)
+
+    def test_keychain_read_error_during_the_version_check_changes_nothing(self):
+        self.version = "2.1.400"
+
+        def unreadable(service, account):
+            if (service, account) == LIVE:
+                raise KeychainError("reading keychain service %r failed (security exit 36)" % service)
+        self.kc.before_read = unreadable
+        lines = self.tick(NOW)
+        self.assertIn("Claude Code 2.1.400: its keychain item could not be read; storage checked again in 30 min",
+                      lines)
+        self.assertEqual((self.settings().auto, self.state().verified_version, self.cmux.notes()),
+                         (True, VERSION, []))
+        self.kc.before_read = None
+        self.tick(NOW + 60)
+        self.assertEqual(self.version_calls, 1)
+        self.tick(NOW + 1800)
+        self.assertEqual(self.state().verified_version, "2.1.400")
+        self.assertEqual(self.cmux.notes(), ["Claude Code 2.1.400: login storage unchanged"])
+
+    def test_auto_off_notice_is_sent_once_per_version(self):
+        self.version = "2.1.400"
+        self.write_claude_json({"numStartups": 3})
+        self.tick(NOW)
+        self.edit_settings(lambda s: setattr(s, "auto", True))      # acct auto on, nothing fixed
+        lines = self.tick(NOW + 1800)
+        self.assertFalse(self.settings().auto)
+        self.assertIn("automatic switching off: Claude Code 2.1.400 stores its login differently "
+                      "(.claude.json has no oauthAccount.accountUuid)", lines)
+        self.assertEqual(len(self.cmux.notes()), 1)
+        self.version = "2.1.401"
+        self.tick(NOW + 3600)
+        self.assertEqual(self.cmux.notes(), [
+            "Claude Code updated: automatic switching is off (.claude.json has no oauthAccount.accountUuid)"] * 2)
+        notified = self.state().notified
+        self.assertIn("auto-off-version:2.1.400", notified)
+        self.assertIn("auto-off-version:2.1.401", notified)
 
     def test_version_that_cannot_be_read_changes_nothing_and_is_tried_after_1800s(self):
         for failure in ("", None, OSError("no such file")):

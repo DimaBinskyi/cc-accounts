@@ -10,14 +10,18 @@ its reset time is the 5-hour or week reset on record of exactly one account; els
 of exactly one account; else it happened at or after the last switch (or there was none): the
 active account; else nobody (a pane still waiting from before the switch).
 
-`continue` is typed only into a pane whose session is still stopped at the very limit it was queued
-for, not within 35 s of a switch, and only through `panes.continue_pane`, which refuses a pane that
-is working, has text in its input line or keeps the limit menu open. Each stall is queued at most
-once: the key `cont:<session_id>:<at>` in `State.notified` records it.
+`continue` is typed only into a session that still has a current record, is still the one in its
+pane (no other record on that surface seen as late or later), is still stopped at a limit (the
+queued stop or a newer one, which the entry then follows with its tries), not within 35 s of a
+switch, only while the account in use is not out and cannot spend paid credits, and only through
+`panes.continue_pane`, which refuses a pane that is working, has text in its input line or keeps
+the limit menu open. Each stall is queued at most once (the key `cont:<session_id>:<at>` in
+`State.notified` records it) and each session has at most one queue entry.
 
 Keys of `State.notified` (value: epoch seconds when set). "Once" always means one of these:
     version-check-at                    last time the Claude Code version was read
     version:<version>                   "login storage unchanged" told
+    auto-off-version:<version>          "automatic switching is off" told for that version
     relogin:<name>:<ends>               "Re-login needed" told
     login7:<name>:<ends>, login2:...    "Login of <name> ends in ..." told (7 days, 2 days)
     locked-limit:<name>:<resets_at>     "Locked account <name> is at its limit" told
@@ -41,11 +45,11 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ccaccounts import panes, readings, rules, store, swap
 from ccaccounts.keychain import KeychainError, SecurityKeychain
-from ccaccounts.paths import Paths
+from ccaccounts.paths import LIVE_SERVICE, Paths
 from ccaccounts.readings import Limits, Session, Stall
 from ccaccounts.rules import AccountView, Snapshot
 from ccaccounts.store import Account, Settings, State
@@ -56,6 +60,7 @@ VERSION_CHECK_EVERY = 1800
 CONTINUE_DELAY = 35          # after a swap, before `continue` is typed
 TYPED_RECHECK = 45           # after typing, look at the pane again
 WORKING_RECHECK = 15
+HELD_RECHECK = 15            # the account in use cannot take the request yet: look again
 MAX_TRIES = 2
 RESET_GRACE = 60             # after a reset Claude Code normally carries on by itself
 UNKNOWN_RESET_OUT = 3600     # a limit stop that names no reset time: out for an hour
@@ -111,6 +116,15 @@ def stall_owner(stall: Stall, s: Settings, st: State, limits: Dict[str, Limits])
 
 # --------------------------------------------------------------------------- snapshot
 
+def _superseded(sessions: List[Session]) -> Set[str]:
+    """Sessions that are no longer the one in their pane: another session record has the same
+    surface and was seen at the same time or later (after /clear, /resume or a new claude there).
+    A tie counts as superseded: the pane's session cannot be told, so nothing is typed."""
+    return {a.session_id for a in sessions
+            if a.surface and any(b is not a and b.surface == a.surface and b.seen_at >= a.seen_at
+                                 for b in sessions)}
+
+
 @dataclass
 class _Seen:
     """What the files say at the start of a tick."""
@@ -118,6 +132,7 @@ class _Seen:
     waiting: List[Stall]        # every session whose last answer is still a limit stop
     current: List[Stall]        # those whose limit has not lifted yet: walls
     limits: Dict[str, Limits]   # by account name
+    superseded: Set[str]        # session ids no longer in their pane: never queued
 
 
 def _look(p: Paths, s: Settings, now: int) -> _Seen:
@@ -127,6 +142,7 @@ def _look(p: Paths, s: Settings, now: int) -> _Seen:
         waiting=readings.find_stalls(sessions, now, include_passed=True),
         current=readings.find_stalls(sessions, now),
         limits={a.name: readings.read_limits(p, a.email, now) for a in s.accounts},
+        superseded=_superseded(sessions),
     )
 
 
@@ -250,6 +266,7 @@ class _Tick:
         self.claude_version = claude_version
         self.sleep = sleep
         self.lines = []  # type: List[str]
+        self.action = None  # type: Optional[rules.Action]
         self._saved = (copy.deepcopy(s), copy.deepcopy(st))
 
     def run(self) -> List[str]:
@@ -268,7 +285,7 @@ class _Tick:
         self.note_returns(seen)                    # 6
         self.queue_after_reset(seen)               # 6
         self.queue_stragglers(seen)
-        self.work_queue()                          # 7
+        self.work_queue(seen)                      # 7
         self.log_cost()                            # 8
         self.finish(ends)                          # 9
         return self.lines
@@ -311,10 +328,14 @@ class _Tick:
         """Nothing is typed within CONTINUE_DELAY seconds of any switch."""
         return _switched_at(self.st) + CONTINUE_DELAY
 
-    def queue(self, stalls: Iterable[Stall], due_of: Callable[[Stall], int]) -> None:
-        """Queue `continue` for every stall not queued before. A stall outside cmux gets one notice."""
+    def queue(self, stalls: Iterable[Stall], due_of: Callable[[Stall], int], seen: _Seen) -> None:
+        """Queue `continue` for every stall not queued before, at most one entry per session, never
+        for a session that is no longer the one in its pane. A stall outside cmux gets one notice."""
+        queued = {e.get("session_id") for e in self.st.continue_queue if isinstance(e, dict)}
         outside = False
         for x in stalls:
+            if x.session_id in queued or x.session_id in seen.superseded:
+                continue
             key = "cont:%s:%d" % (x.session_id, x.at)
             if key in self.st.notified:
                 continue
@@ -325,6 +346,7 @@ class _Tick:
             due = max(due_of(x), self.typing_from())
             self.st.continue_queue.append({"surface": x.surface, "transcript": x.transcript,
                                            "session_id": x.session_id, "at": x.at, "due": due, "tries": 0})
+            queued.add(x.session_id)
             self.say("continue queued for session %s in %d s" % (x.session_id, due - self.now))
         if outside:
             self.notify("A session outside cmux is waiting: type continue")
@@ -349,10 +371,20 @@ class _Tick:
         version = version.strip()
         if version == self.st.verified_version:
             return
+        # An item that cannot be read right now says nothing about how it is stored: check later.
+        # (storage_check reports an unreadable item like a wrongly shaped one, so read it here first.)
+        try:
+            self.kc.read(LIVE_SERVICE, self.p.user)
+        except KeychainError:
+            self.say("Claude Code %s: its keychain item could not be read; storage checked again in %d min"
+                     % (version, VERSION_CHECK_EVERY // 60))
+            return
         problems = swap.storage_check(self.p, self.kc)
         if problems:
             self.s.auto = False
-            self.notify("Claude Code updated: automatic switching is off (%s)" % problems[0])
+            self.say("automatic switching off: Claude Code %s stores its login differently (%s)" % (version, problems[0]))
+            self.notify_once("auto-off-version:" + version,
+                             "Claude Code updated: automatic switching is off (%s)" % problems[0])
             return
         self.st.verified_version = version
         self.notify_once("version:" + version, "Claude Code %s: login storage unchanged" % version)
@@ -368,6 +400,13 @@ class _Tick:
         # Readings so far were made under the previous login, and stalls from before now are not
         # the new account's.
         readings.mark_stale(self.p)
+        # The owner chose this account by hand: look at it afresh, not through what was last known
+        # about it (its allowance may have changed). If it really is at a limit, the next request
+        # stops and the wall rule takes over.
+        self.st.out_until.pop(name, None)
+        account = self.account(name)
+        if account is not None:
+            readings.forget_limits(self.p, account.email)
         entry = {"at": self.now, "from": previous, "to": name, "reason": "hand-login"}
         self.st.last_switch = entry
         store.append_switch(self.p, entry)
@@ -416,12 +455,18 @@ class _Tick:
                 continue
             if owner == active:
                 mine.append(x)
-                until = x.resets_at or self.now + UNKNOWN_RESET_OUT
-            elif x.resets_at:
-                until = x.resets_at
-            else:
-                continue
             old = st.out_until.get(owner, 0)
+            if x.resets_at:
+                until = x.resets_at
+            elif owner != active:
+                continue
+            elif x.at:
+                until = x.at + UNKNOWN_RESET_OUT          # fixed by the stop: never moves later
+            else:
+                # A stop with no time either: an hour from when it is first seen, not pushed on.
+                until = self.now + UNKNOWN_RESET_OUT if old <= self.now else old
+            if until <= self.now:
+                continue
             if until > old:
                 st.out_until[owner] = until
                 if old <= self.now:
@@ -436,7 +481,7 @@ class _Tick:
 
     def decide_and_act(self, seen: _Seen) -> None:
         snap, _ = _snapshot(self.p, seen, self.s, self.st, self.now)
-        action = rules.decide(snap)
+        action = self.action = rules.decide(snap)
         self.can_spend_notices(action, snap)
         self.forget_resumed_pauses()
         if action.pause_active:
@@ -503,7 +548,7 @@ class _Tick:
         if had_all_out and target_view is not None and not rules._is_out(target_view, self.now):
             self.notify("%s is back" % target)
         if action.continue_panes:
-            self.queue(seen.waiting, lambda x: self.now + CONTINUE_DELAY)
+            self.queue(seen.waiting, lambda x: self.now + CONTINUE_DELAY, seen)
         return None
 
     def retry_later(self, target: str, message: str) -> None:
@@ -560,12 +605,15 @@ class _Tick:
             self.say("back from a limit: %s" % ", ".join(expired))
         if "all-out" not in st.notified:
             return
-        for a in self.s.accounts:
-            view = self.view(a.name, seen)
-            if a.name in expired and view.eligible and not rules._is_out(view, self.now):
-                del st.notified["all-out"]
-                self.notify("%s is back" % a.name)
-                return
+        back = next((a.name for a in self.s.accounts
+                     if a.name in expired and self.view(a.name, seen).eligible
+                     and not rules._is_out(self.view(a.name, seen), self.now)), None)
+        if (back is None and self.action is not None and self.action.kind != "wait" and self.active_is_known()
+                and not rules._is_out(self.view(st.active, seen), self.now)):
+            back = st.active        # back without an out_until ending, e.g. its window rolled over
+        if back is not None:
+            del st.notified["all-out"]
+            self.notify("%s is back" % back)
 
     def active_is_known(self) -> bool:
         return self.account(self.st.active) is not None
@@ -577,7 +625,7 @@ class _Tick:
         passed = [x for x in seen.waiting
                   if x.resets_at and self.now - x.resets_at >= RESET_GRACE
                   and self.owner(x, seen) == self.st.active]
-        self.queue(passed, lambda x: self.now + CONTINUE_DELAY)
+        self.queue(passed, lambda x: self.now + CONTINUE_DELAY, seen)
 
     def queue_stragglers(self, seen: _Seen) -> None:
         """Panes stopped at another account's limit (or before the last switch) while the active
@@ -591,12 +639,12 @@ class _Tick:
         if any(self.owner(x, seen) == active for x in seen.current):
             return
         others = [x for x in seen.waiting if self.owner(x, seen) != active]
-        self.queue(others, lambda x: max(self.now, x.at + CONTINUE_DELAY))
+        self.queue(others, lambda x: max(self.now, x.at + CONTINUE_DELAY), seen)
 
     # --- 7: typing `continue` ------------------------------------------------------------
 
-    def work_queue(self) -> None:
-        sessions = None  # type: Optional[Dict[str, Session]]
+    def work_queue(self, seen: _Seen) -> None:
+        fresh = None  # type: Optional[List[Session]]
         kept = []
         for entry in self.st.continue_queue:
             if not _is_entry(entry):
@@ -609,28 +657,56 @@ class _Tick:
                 entry["due"] = self.typing_from()
                 kept.append(entry)
                 continue
-            if sessions is None:
-                sessions = {x.session_id: x for x in readings.read_sessions(self.p, self.now)}
-            if self.continue_one(entry, sessions):
+            if fresh is None:          # read again: the files may have changed during a swap
+                fresh = readings.read_sessions(self.p, self.now)
+            if self.continue_one(entry, fresh, seen):
                 kept.append(entry)
         self.st.continue_queue = kept
 
-    def continue_one(self, entry: dict, sessions: Dict[str, Session]) -> bool:
+    def held_because(self, seen: _Seen) -> Optional[str]:
+        """Why the account in use cannot take a `continue` now (None: it can). On an account that is
+        out it would only stop again; on one that can spend paid credits it would spend them."""
+        active = self.st.active
+        if not self.active_is_known():
+            return "the account in use is not known"
+        if rules._is_out(self.view(active, seen), self.now):
+            return "%s is out" % active
+        if readings.can_spend(self.p) is True:
+            return "%s can spend paid credits" % active
+        return None
+
+    def continue_one(self, entry: dict, fresh: List[Session], seen: _Seen) -> bool:
         """Look at one due entry and maybe type. Returns whether it stays in the queue."""
         sid = entry["session_id"]
+        session = next((x for x in fresh if x.session_id == sid), None)
+        if session is None:
+            self.say("session %s has no current record; nothing typed" % sid)
+            return False
+        if sid in _superseded(fresh):
+            self.say("another session is in the pane of session %s now; nothing typed" % sid)
+            return False
         if readings.last_answer_ok(entry["transcript"]):
             self.say("session %s answered again; nothing typed" % sid)
             return False
-        # The gate: the session must still be stopped at the very limit it was queued for.
-        session = sessions.get(sid)
-        stalls = readings.find_stalls([session], self.now, include_passed=True) if session else []
-        if not stalls or stalls[0].at != entry["at"]:
+        # The gate: the session must still be stopped at a limit, the queued stop or a newer one.
+        stalls = readings.find_stalls([session], self.now, include_passed=True)
+        if not stalls or stalls[0].at < entry["at"]:
             self.say("session %s is no longer stopped at that limit; nothing typed" % sid)
             return False
+        if stalls[0].at != entry["at"]:
+            # The `continue` was answered by a new stop: the same entry follows it, tries and all.
+            entry["at"] = stalls[0].at
+            self.st.notified.setdefault("cont:%s:%d" % (sid, entry["at"]), self.now)
+            self.say("session %s stopped at a limit again" % sid)
         if entry["tries"] >= MAX_TRIES:
             self.say("session %s did not continue after %d tries" % (sid, MAX_TRIES))
             self.notify("A pane did not continue after two tries")
             return False
+        held = self.held_because(seen)
+        if held is not None:
+            entry["due"] = self.now + HELD_RECHECK
+            self.say("continue for session %s held: %s" % (sid, held))
+            return True
         surface = session.surface           # where the session is now
         result = panes.continue_pane(self.cmux, surface, sleep=self.sleep) if surface else "gone"
         if result == "typed":

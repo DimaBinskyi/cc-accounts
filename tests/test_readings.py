@@ -155,6 +155,12 @@ class SessionsTests(ReadingsTestCase):
         self.assertEqual(readings.read_sessions(self.p, NOW),
                          [Session("outside", "", "/t/x.jsonl", 0, NOW)])
 
+    def test_sessions_ignore_dot_prefixed_temp_files(self):
+        self.write_sess("real")
+        temp = self.write_sess(".tmp.123")     # a complete two-line record, still a temp file
+        self.assertTrue(temp.read_text().count("\n") == 2)
+        self.assertEqual([s.session_id for s in readings.read_sessions(self.p, NOW)], ["real"])
+
     def test_sessions_max_age_is_a_parameter(self):
         self.write_sess("s", seen=NOW - 500)
         self.assertEqual(readings.read_sessions(self.p, NOW, max_age=499), [])
@@ -353,6 +359,12 @@ class MarkStaleTests(ReadingsTestCase):
         readings.mark_stale(self.p)
         self.assertEqual(sorted(os.listdir(sess_dir)), ["empty", "orphan.stale", "short"])
 
+    def test_mark_stale_ignores_dot_prefixed_temp_files(self):
+        self.write_sess("s1")
+        self.write_sess(".tmp.123")
+        readings.mark_stale(self.p)
+        self.assertEqual(sorted(os.listdir(self.p.bar_dir / "sess")), [".tmp.123", "s1", "s1.stale"])
+
     def test_mark_stale_without_sess_directory_does_nothing(self):
         readings.mark_stale(self.p)
         self.assertFalse((self.p.bar_dir / "sess").exists())
@@ -381,6 +393,19 @@ class PruneTests(ReadingsTestCase):
         os.utime(new_junk, (NOW - 100, NOW - 100))
         readings.prune_sessions(self.p, NOW)
         self.assertEqual(os.listdir(sess_dir), ["new-junk"])
+
+    def test_prune_removes_old_temp_files_and_keeps_fresh_ones(self):
+        day = 86400
+        sess_dir = self.p.bar_dir / "sess"
+        self.write_sess("session")
+        old = self.write_sess(".tmp.123")
+        edge = self.write_sess(".tmp.124")                    # exactly max_age old: kept
+        fresh = self.write_sess(".tmp.456", seen=NOW - 10 * day)   # old content, new file: kept
+        os.utime(old, (NOW - day - 1, NOW - day - 1))
+        os.utime(edge, (NOW - day, NOW - day))
+        os.utime(fresh, (NOW - 100, NOW - 100))
+        readings.prune_sessions(self.p, NOW)
+        self.assertEqual(sorted(os.listdir(sess_dir)), [".tmp.124", ".tmp.456", "session"])
 
     def test_prune_max_age_is_a_parameter(self):
         self.write_sess("s", seen=NOW - 500)

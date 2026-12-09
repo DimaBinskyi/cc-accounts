@@ -8,6 +8,7 @@ Files read (all under `Paths.bar_dir` unless noted):
     sess/<session_id>   line 1 `surface<TAB>cache_expires_at<TAB>seen_at<TAB>transcript_path`,
                         line 2 `r5_pct r5_reset r7_pct r7_reset`
     sess/<id>.stale     line 2 of the session file as it was when the login was swapped (see `mark_stale`)
+    sess/.*             temp files of an atomic write (`.tmp.<pid>`): never a session, pruned when old
     transcript          a session's `.jsonl` log; only its last 256 KB is read
     Paths.claude_json   `cachedExtraUsageDisabledReason`, Claude Code's note on paid extra usage
 """
@@ -121,13 +122,24 @@ def _sess_dir(p: Paths) -> Path:
     return p.bar_dir / "sess"
 
 
-def _session_files(p: Paths) -> List[Path]:
-    """Session files in name order: regular files that are not `.stale` marks."""
+def _regular_files(p: Paths) -> List[Path]:
+    """Every regular file in `sess/`, in name order."""
     try:
-        entries = sorted(_sess_dir(p).iterdir())
-        return [e for e in entries if not e.name.endswith(STALE_SUFFIX) and e.is_file()]
+        return [e for e in sorted(_sess_dir(p).iterdir()) if e.is_file()]
     except OSError:
         return []
+
+
+def _session_files(p: Paths) -> List[Path]:
+    """Session files in name order. Not `.stale` marks, and not names starting with "." (the
+    status bar script's `.tmp.<pid>` files and our own temp files are never sessions)."""
+    return [e for e in _regular_files(p)
+            if not e.name.startswith(".") and not e.name.endswith(STALE_SUFFIX)]
+
+
+def _leftover_files(p: Paths) -> List[Path]:
+    """Files in `sess/` whose names start with ".": temp files, and what a crashed run left."""
+    return [e for e in _regular_files(p) if e.name.startswith(".")]
 
 
 def _parse_session(path: Path) -> Optional[Session]:
@@ -182,7 +194,8 @@ def mark_stale(p: Paths) -> None:
 
 def prune_sessions(p: Paths, now: int, max_age: int = 86400) -> None:
     """Delete session files (and their marks) not seen for `max_age` seconds. A file that is not
-    a session record at all is judged by its modification time instead."""
+    a session record at all, and a temp file (name starting with ".") left by a crashed run, is
+    judged by its modification time instead."""
     cutoff = now - max_age
     for path in _session_files(p):
         session = _parse_session(path)
@@ -196,6 +209,12 @@ def prune_sessions(p: Paths, now: int, max_age: int = 86400) -> None:
                 except FileNotFoundError:
                     pass
         except OSError:
+            continue
+    for path in _leftover_files(p):
+        try:
+            if os.stat(path).st_mtime < cutoff:
+                path.unlink()
+        except OSError:     # includes a file that vanished meanwhile
             continue
 
 

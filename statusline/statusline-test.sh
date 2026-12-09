@@ -223,6 +223,20 @@ echo "61 $R5 21 $R7" > "$tmp/st/sess/other-session.stale"
 go "$tmp/st" "$(edit "$(reading 61 "$R5" 21 "$R7")")" CMUX_SURFACE_ID=s > /dev/null
 expect "another session's stale mark does not stop this session being credited" "$(cat "$tmp/st/acct/a@example.com" 2>/dev/null)" "61 $R5 21 $R7"
 
+# a run that carries no rate limits says nothing about the login: it must not use up the mark
+rm -rf "$tmp/sg"; mkdir -p "$tmp/sg/acct" "$tmp/sg/sess"
+echo "50 $R5 20 $R7" > "$tmp/sg/acct/a@example.com"
+echo "61 $R5 21 $R7" > "$tmp/sg/sess/test-123.stale"
+go "$tmp/sg" "$(edit 'del(.rate_limits)')" CMUX_SURFACE_ID=s > /dev/null
+expect "a run without rate limits leaves the stale mark alone" "$([ -f "$tmp/sg/sess/test-123.stale" ] && echo there || echo gone)" there
+expect "a run without rate limits changes no account record" "$(cat "$tmp/sg/acct/a@example.com" 2>/dev/null)" "50 $R5 20 $R7"
+go "$tmp/sg" "$(edit "$(reading 61 "$R5" 21 "$R7")")" CMUX_SURFACE_ID=s > /dev/null
+expect "after it, the old numbers are still not credited" "$(cat "$tmp/sg/acct/a@example.com" 2>/dev/null)" "50 $R5 20 $R7"
+expect "after it, the old numbers leave the mark in place" "$([ -f "$tmp/sg/sess/test-123.stale" ] && echo there || echo gone)" there
+go "$tmp/sg" "$(edit "$(reading 62 "$R5" 21 "$R7")")" CMUX_SURFACE_ID=s > /dev/null
+expect "then new numbers are credited" "$(cat "$tmp/sg/acct/a@example.com" 2>/dev/null)" "62 $R5 21 $R7"
+expect "then new numbers clear the mark" "$([ -e "$tmp/sg/sess/test-123.stale" ] && echo there || echo gone)" gone
+
 printf '\n\033[1mmarks and note\033[0m\n'
 out=$(go "$tmp/mk" "$full" STATUSLINE_ACCOUNTS_CONF="$tmp/marks.conf")
 expect_has "marks and note are shown: the mark is on the account's segment" "$(nth "$out" 2)" " · 🔒 "

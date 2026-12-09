@@ -202,7 +202,9 @@ isnum "${r7_pct:-}" && isnum "${r7_reset:-}" && [ "$r7_reset" -gt "$now" ] && li
 # reading this session had at that moment. While the session still reports exactly that, the
 # numbers belong to the login that was swapped out: credit them to nobody. Once the reading
 # differs, the session has spoken under the new login: drop the mark and go on as usual.
-if [ -n "$sess_ok" ] && [ -f "$sess_dir/$sid.stale" ]; then
+# A run with no live reading (no limits sent, or windows already over) says nothing about
+# the login: it leaves the mark alone and credits nobody anyway.
+if [ -n "$sess_ok" ] && [ -n "$live5$live7" ] && [ -f "$sess_dir/$sid.stale" ]; then
   stale=""; read -r stale < "$sess_dir/$sid.stale" || :
   if [ "$stale" = "$sess_reading" ]; then
     live5=""; live7=""

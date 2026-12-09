@@ -97,6 +97,7 @@ class TableTests(unittest.TestCase):
         a = decide(snap("kz", [acct("kz", 40, 8), acct("pers", 62, 13)], active_can_spend=True))
         self.assertEqual((a.kind, a.target, a.reason), ("switch", "pers", "paid-usage"))
         self.assertEqual(a.pause_active, "paid-usage")
+        self.assertFalse(a.continue_panes)
 
     def test_paid_usage_no_target(self):
         a = decide(snap("kz", [acct("kz", 40, 8), acct("pers", 62, 13, eligible=False)],
@@ -124,7 +125,7 @@ class ShapeTests(unittest.TestCase):
             self.assertFalse(a.continue_panes)
             self.assertEqual(a.pause_active, "")
 
-    def test_only_the_wall_switch_continues_panes(self):
+    def test_panes_continue_only_when_the_switch_leaves_an_account_at_a_wall(self):
         early = decide(snap("kz", [acct("kz", 95, 8), acct("pers", 62, 13)]))
         back = decide(snap("pers", [acct("kz", 5, 8), acct("pers", 62, 13)]))
         paid = decide(snap("kz", active_can_spend=True))
@@ -236,7 +237,41 @@ class PaidUsageTests(unittest.TestCase):
     def test_paid_usage_beats_the_wall_rule(self):
         a = decide(snap("kz", [acct("kz", 100, 8), acct("pers", 62, 13)],
                         active_stalled=True, active_can_spend=True))
-        self.assertEqual((a.reason, a.pause_active, a.continue_panes), ("paid-usage", "paid-usage", False))
+        self.assertEqual((a.kind, a.target, a.reason, a.pause_active),
+                         ("switch", "pers", "paid-usage", "paid-usage"))
+
+    def test_paid_usage_at_a_stall_continues_the_panes(self):
+        a = decide(snap("kz", [acct("kz", 40, 8), acct("pers", 62, 13)],
+                        active_stalled=True, active_can_spend=True))
+        self.assertEqual((a.kind, a.target, a.reason, a.pause_active, a.continue_panes),
+                         ("switch", "pers", "paid-usage", "paid-usage", True))
+
+    def test_paid_usage_with_the_active_out_by_percent_continues_the_panes(self):
+        for kz in (acct("kz", 100, 8), acct("kz", 40, 100)):
+            a = decide(snap("kz", [kz, acct("pers", 62, 13)], active_can_spend=True))
+            self.assertEqual((a.kind, a.target, a.reason, a.pause_active, a.continue_panes),
+                             ("switch", "pers", "paid-usage", "paid-usage", True))
+
+    def test_paid_usage_with_the_active_out_until_continues_the_panes(self):
+        a = decide(snap("kz", [acct("kz", 40, 8, out_until=100600), acct("pers", 62, 13)],
+                        active_can_spend=True))
+        self.assertEqual((a.kind, a.continue_panes), ("switch", True))
+
+    def test_paid_usage_below_the_wall_does_not_continue_the_panes(self):
+        # Over the early-move threshold is not a wall: nothing is stalled, nothing to continue.
+        a = decide(snap("kz", [acct("kz", 96, 8), acct("pers", 62, 13)], active_can_spend=True))
+        self.assertEqual((a.kind, a.continue_panes), ("switch", False))
+
+    def test_paid_usage_last_fallback_at_a_wall_continues_the_panes(self):
+        a = decide(snap("kz", [acct("kz", 100, 8), acct("pers", 10, 13, out_until=100600)],
+                        active_stalled=True, active_can_spend=True))
+        self.assertEqual((a.kind, a.target, a.continue_panes), ("switch", "pers", True))
+
+    def test_paid_usage_without_a_target_at_a_wall_stays_and_does_not_continue(self):
+        a = decide(snap("kz", [acct("kz", 100, 8), acct("pers", 10, 13, eligible=False)],
+                        active_stalled=True, active_can_spend=True))
+        self.assertEqual((a.kind, a.target, a.pause_active, a.continue_panes),
+                         ("stay", None, "paid-usage", False))
 
 
 class WallTests(unittest.TestCase):

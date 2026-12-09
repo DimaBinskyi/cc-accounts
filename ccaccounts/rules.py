@@ -10,12 +10,14 @@ Words used below:
 
 `Snapshot.accounts` is in priority order, first = most preferred; "first" and "ties" below refer to it.
 
-Rules, first match wins (`stay` and `wait` carry no target; only the wall switch sets `continue_panes`):
+Rules, first match wins (`stay` and `wait` carry no target; `continue_panes` is set only when the switch
+leaves an account that is at a wall, i.e. out or stalled: rule 4, and rule 3 in that case):
     1  a lock is set                        stay
     2  automatic switching is off           stay
     3  the active account can spend money   switch to the first below candidate, else the candidate with
                                             the lowest p5, else the eligible other account that is back
-                                            soonest; `pause_active="paid-usage"` either way
+                                            soonest; `pause_active="paid-usage"` either way; a switch
+                                            continues the panes if the active account is out or stalled
     4  the active account is out or stalled switch (wall) to the first below candidate, else the candidate
                                             with the lowest p5; none: wait. Ignores pacing.
     5  the active account is at or above   switch (early-5h / early-week) to the first below candidate if
@@ -110,6 +112,7 @@ def decide(s: Snapshot) -> Action:
     candidates = [a for a in others if _is_candidate(a, s.now)]
     earlier = [a for a in s.accounts[:active_index] if _is_candidate(a, s.now)]
     paced = s.now - s.last_auto_switch_at >= PACING_SECONDS
+    at_wall = _is_out(active, s.now) or s.active_stalled
 
     if s.active_can_spend:
         target = _pick(candidates, s.th5, s.th7)
@@ -120,9 +123,10 @@ def decide(s: Snapshot) -> Action:
                 target = min(eligible_others, key=lambda a: a.out_until)
         if target is None:
             return Action("stay", reason="no-target", pause_active="paid-usage")
-        return Action("switch", target=target.name, reason="paid-usage", pause_active="paid-usage")
+        return Action("switch", target=target.name, reason="paid-usage", pause_active="paid-usage",
+                      continue_panes=at_wall)
 
-    if _is_out(active, s.now) or s.active_stalled:
+    if at_wall:
         target = _pick(candidates, s.th5, s.th7)
         if target is None:
             return Action("wait", reason="no-candidate")

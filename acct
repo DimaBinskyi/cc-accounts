@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -I
+"""Entry point. Installed as a symlink, so resolve the real path to find the package."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from ccaccounts.cli import main  # noqa: E402
+
+sys.exit(main(sys.argv[1:]))

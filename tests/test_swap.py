@@ -811,10 +811,11 @@ class AdoptTests(SwapTestCase):
         new_login = login(NEW, "new-1", sub="pro")
         self.kc.items[LIVE]["claudeAiOauth"] = new_login
         self.write_claude_json(dict(self.claude_json_data, oauthAccount=NEW_ID))
+        self.assertFalse(self.st.hold_back)
         self.assertEqual(self.adopt(), "added:jodoework")
         self.assertEqual([a.name for a in self.s.accounts], ["kz", "pers", "jodoework"])
         self.assertEqual(self.s.accounts[-1], Account("jodoework", "Jo.Doe+work@example.com", NEW, "Pro"))
-        self.assertEqual(self.st.active, "jodoework")
+        self.assertEqual((self.st.active, self.st.hold_back), ("jodoework", True))   # a hand login is a choice
         parked = self.parked(NEW)
         self.assertSame(parked["claudeAiOauth"], new_login, "parked login wrong")
         self.assertEqual(parked["oauthAccount"], NEW_ID)

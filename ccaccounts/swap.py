@@ -465,8 +465,9 @@ def switch_to(p: Paths, kc, s: Settings, st: State, name: str, reason: str, now:
 def adopt_live(p: Paths, kc, s: Settings, st: State, now: int) -> Optional[str]:
     """Make the state follow the signed-in login, e.g. after a /login by hand. Returns None (nothing to
     do, or an unknown login whose identity is not in .claude.json yet), "known:<name>" (state now
-    names that account and holds back) or "added:<name>" (parked as a new last account, now active).
-    Never swaps. A KeychainError is raised as is."""
+    names that account) or "added:<name>" (parked as a new last account, now active). Either way a
+    hand login is the owner's choice, so the state holds back as after `acct use`. Never swaps.
+    A KeychainError is raised as is."""
     login = _login_of(kc.read(LIVE_SERVICE, p.user))
     if not _parkable(login):
         return None
@@ -487,6 +488,7 @@ def adopt_live(p: Paths, kc, s: Settings, st: State, now: int) -> Optional[str]:
         return None
     added = park(p, kc, s, login, identity)
     st.active = added.name
+    st.hold_back = True
     return "added:" + added.name
 
 

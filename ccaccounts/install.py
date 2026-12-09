@@ -142,10 +142,40 @@ def _spike_names(index: Path) -> Tuple[List[str], int]:
     return ordered, len(raw) - len(names)
 
 
+def _expires(login: dict) -> float:
+    """`expiresAt` of a login (milliseconds); 0 when it is missing or not a number."""
+    value = login.get("expiresAt")
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def _parked_is_newer(kc, s: store.Settings, login: dict) -> bool:
+    """Whether `login` belongs to an account that is already known and whose parked login (it must hold a
+    refresh token) does not end before it. Renewing a login changes both tokens and kills the old refresh
+    token, so a spike copy that is not newer than the parked one is a dead login: it must not replace it.
+    A parked item that is missing or holds no usable login does not count. A keychain error is raised."""
+    uuid = login.get("accountUuid")
+    if not (isinstance(uuid, str) and uuid and login.get("refreshToken")
+            and any(a.uuid == uuid for a in s.accounts)):
+        return False
+    item = kc.read(PARK_SERVICE, uuid)
+    parked = item.get("claudeAiOauth") if isinstance(item, dict) else None
+    return isinstance(parked, dict) and bool(parked.get("refreshToken")) and _expires(parked) >= _expires(login)
+
+
+def _delete_spike(kc, name: str) -> Optional[str]:
+    """Delete the spike item; None when done, else why not."""
+    try:
+        kc.delete(SPIKE_SERVICE, name)
+    except KeychainError as error:
+        return _clean(str(error))
+    return None
+
+
 def _migrate_one(p: Paths, kc, s: store.Settings, name: str) -> Tuple[str, str]:
     """Move one spike login into the tool's own Keychain item. Returns the outcome ("done", "missing" = no
     such spike item, "skipped" = an item with nothing to move, "failed") and a line about it. The spike item
-    is deleted only after the parked copy was read back and holds the same login; it stays in every other case."""
+    is deleted only after the parked copy was read back and holds the same login (or after the parked login
+    was found to be newer and was kept); it stays in every other case."""
     try:
         item = kc.read(SPIKE_SERVICE, name)
         if item is None:
@@ -154,6 +184,12 @@ def _migrate_one(p: Paths, kc, s: store.Settings, name: str) -> Tuple[str, str]:
         identity = item.get("oauthAccount")
         if not isinstance(login, dict) or not isinstance(identity, dict):
             return "skipped", "skipped, the item has no login or no account details; it was left in place"
+        if _parked_is_newer(kc, s, login):
+            trouble = _delete_spike(kc, name)
+            if trouble:
+                return "failed", "the parked login is newer and was kept, but the spike item could not be " \
+                                 "deleted: " + trouble
+            return "done", "the parked login is newer, kept it; spike item deleted"
         account = swap.park(p, kc, s, login, identity, name=name, label=SPIKE_LABELS.get(name))
         back = kc.read(PARK_SERVICE, account.uuid)
         if not isinstance(back, dict) or back.get("claudeAiOauth") != login:
@@ -161,11 +197,9 @@ def _migrate_one(p: Paths, kc, s: store.Settings, name: str) -> Tuple[str, str]:
                              "the spike item was left in place"
     except (KeychainError, ValueError) as error:
         return "failed", "not migrated, %s; the spike item was left in place" % _clean(str(error))
-    try:
-        kc.delete(SPIKE_SERVICE, name)
-    except KeychainError as error:
-        return "failed", "parked as %s, but the spike item could not be deleted: %s" % (
-            account.email, _clean(str(error)))
+    trouble = _delete_spike(kc, name)
+    if trouble:
+        return "failed", "parked as %s, but the spike item could not be deleted: %s" % (account.email, trouble)
     return "done", "parked as %s, spike item deleted" % account.email
 
 

@@ -471,15 +471,121 @@ class MigrationTests(InstallTestCase):
         self.assertEqual([a.name for a in accounts], ["kz", "pers", "abc", "zed"])
         self.assertEqual([a.label for a in accounts], ["Team", "Max", "Max", "Pro"])    # the default label applies
 
-    def test_a_known_account_is_refreshed_while_its_spike_item_still_exists(self):
-        del self.kc.items[LIVE]
+    # --- a spike item for an account that is already known: only a newer login replaces the parked one ---
+
+    NEWER_NOTE = "kz: the parked login is newer, kept it; spike item deleted"
+
+    def known_kz(self, parked_expires, spike_expires, parked_tag="kz-parked"):
+        """kz is in the settings with a parked login; its spike item still exists. The two logins differ in
+        their tokens and in `expiresAt` (milliseconds; None = the key is left out). Nobody is signed in."""
+        self.kc.items.pop(LIVE, None)
         store.save_settings(self.p, Settings(accounts=[Account("kz", "kz@example.com", KZ, "Team")]))
-        self.kc.items[(PARK_SERVICE, KZ)] = {"claudeAiOauth": login(KZ, "kz-old"), "oauthAccount": KZ_ID,
+        parked = login(KZ, parked_tag)
+        spike = login(KZ, "kz-spike")
+        for the_login, expires in ((parked, parked_expires), (spike, spike_expires)):
+            if expires is None:
+                del the_login["expiresAt"]
+            else:
+                the_login["expiresAt"] = expires
+        self.kc.items[(PARK_SERVICE, KZ)] = {"claudeAiOauth": parked, "oauthAccount": KZ_ID,
                                              "parkedAt": "2026-11-01 10:00:00"}
-        self.ok()
-        self.assertEqual(self.parked(KZ)["claudeAiOauth"], login(KZ, "kz-1"))
-        self.assertEqual(self.names(), ["kz", "pers"])
+        self.park_spike("kz", spike, KZ_ID)
+        return copy.deepcopy(self.kc.items[(PARK_SERVICE, KZ)])
+
+    def assert_parked_kept(self, before, lines):
+        self.assertEqual(self.parked(KZ), before)                               # byte for byte, parkedAt included
+        self.assertNotIn(("write", PARK_SERVICE, KZ), self.kc.ops)
         self.assertNotIn((SPIKE, "kz"), self.kc.items)
+        self.assertIn("     " + self.NEWER_NOTE, lines)
+        self.assertEqual(self.step(lines, 2), "2. migrated kz, pers")
+
+    def test_a_parked_login_that_is_newer_than_the_spike_copy_is_kept(self):
+        before = self.known_kz(parked_expires=2000, spike_expires=1000)
+        code, lines = self.go()
+        self.assertEqual(code, 0, lines)
+        self.assert_parked_kept(before, lines)
+
+    def test_a_parked_login_with_the_same_end_as_the_spike_copy_is_kept(self):
+        before = self.known_kz(parked_expires=1000, spike_expires=1000)
+        code, lines = self.go()
+        self.assertEqual(code, 0, lines)
+        self.assert_parked_kept(before, lines)
+
+    def test_a_known_account_is_refreshed_when_the_spike_login_is_newer(self):
+        self.known_kz(parked_expires=1000, spike_expires=2000)
+        code, lines = self.go()
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(self.parked(KZ)["claudeAiOauth"]["accessToken"], SECRET + "access-kz-spike")
+        self.assertEqual(self.parked(KZ)["claudeAiOauth"]["expiresAt"], 2000)
+        self.assertNotIn((SPIKE, "kz"), self.kc.items)
+        self.assertIn("     kz: parked as kz@example.com, spike item deleted", lines)
+        self.assertEqual(self.names(), ["kz", "pers"])
+
+    def test_a_known_account_without_a_parked_item_is_parked_from_the_spike(self):
+        self.known_kz(parked_expires=2000, spike_expires=1000)
+        del self.kc.items[(PARK_SERVICE, KZ)]
+        self.ok()
+        self.assertEqual(self.parked(KZ)["claudeAiOauth"]["accessToken"], SECRET + "access-kz-spike")
+        self.assertNotIn((SPIKE, "kz"), self.kc.items)
+
+    def test_a_parked_item_that_holds_no_usable_login_is_replaced_from_the_spike(self):
+        later = dict(login(KZ, "kz-parked"), expiresAt=2000)          # ends after the spike copy, but is no login
+        no_refresh = {k: v for k, v in later.items() if k != "refreshToken"}
+        for label, broken in (("no login", {"oauthAccount": KZ_ID}),
+                              ("no refresh token", {"claudeAiOauth": no_refresh}),
+                              ("empty refresh token", {"claudeAiOauth": dict(later, refreshToken="")}),
+                              ("login is text", {"claudeAiOauth": "text"})):
+            with self.subTest(label):           # the label, not the item: a failure message must hold no token
+                self.known_kz(parked_expires=2000, spike_expires=1000)
+                self.kc.items[(PARK_SERVICE, KZ)] = dict(broken)
+                self.ok()
+                self.assertEqual(self.parked(KZ)["claudeAiOauth"]["accessToken"], SECRET + "access-kz-spike")
+
+    def test_a_missing_or_odd_end_counts_as_zero(self):
+        before = self.known_kz(parked_expires=500, spike_expires=None)           # the spike has no end: 0 < 500
+        self.assertEqual(self.go()[0], 0)
+        self.assertEqual(self.parked(KZ), before)
+        self.known_kz(parked_expires=None, spike_expires=500)                    # the parked one has none: 500 > 0
+        self.assertEqual(self.go()[0], 0)
+        self.assertEqual(self.parked(KZ)["claudeAiOauth"]["expiresAt"], 500)
+        before = self.known_kz(parked_expires="soon", spike_expires=True)        # neither is a number: 0 and 0
+        self.assertEqual(self.go()[0], 0)
+        self.assertEqual(self.parked(KZ), before)
+
+    def test_a_spike_login_that_cannot_be_parked_is_never_deleted_in_favour_of_a_parked_one(self):
+        self.known_kz(parked_expires=2000, spike_expires=1000)
+        del self.kc.items[(SPIKE, "kz")]["claudeAiOauth"]["refreshToken"]
+        code, lines = self.go()
+        self.assertEqual(code, 1)
+        self.assertIn((SPIKE, "kz"), self.kc.items)
+        self.assertNotIn(self.NEWER_NOTE, "\n".join(lines))
+
+    def test_a_failed_delete_of_a_leftover_spike_item_keeps_the_newer_parked_login_and_the_item(self):
+        before = self.known_kz(parked_expires=2000, spike_expires=1000)
+        self.kc.fail_delete = True
+        code, lines = self.go()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.parked(KZ), before)
+        self.assertIn((SPIKE, "kz"), self.kc.items)
+        text = "\n".join(lines)
+        self.assertIn("kz: the parked login is newer and was kept, but the spike item could not be deleted", text)
+        self.assertNotIn("parked as", text.split("pers:")[0])                   # no claim that a park happened
+
+    def test_a_parked_item_that_cannot_be_read_keeps_the_spike_item_and_changes_nothing(self):
+        before = self.known_kz(parked_expires=1000, spike_expires=2000)
+        original_read = self.kc.read
+
+        def read(service, account):
+            if (service, account) == (PARK_SERVICE, KZ):
+                raise KeychainError("reading keychain service %r failed (simulated)" % service)
+            return original_read(service, account)
+
+        self.kc.read = read
+        code, lines = self.go()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.kc.items[(PARK_SERVICE, KZ)], before)
+        self.assertIn((SPIKE, "kz"), self.kc.items)
+        self.assertIn("kz: not migrated", "\n".join(lines))
 
     def test_a_name_that_is_taken_by_another_account_is_a_problem_and_keeps_the_item(self):
         del self.kc.items[LIVE]

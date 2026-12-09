@@ -114,9 +114,39 @@ class DetectionTests(unittest.TestCase):
             screen = "⏺ DONE\n──────\n❯" + tail + "\n──────\n  status\n"
             self.assertTrue(input_is_empty(screen), repr(tail))
             self.assertEqual(input_text(screen), "", repr(tail))
-        self.assertTrue(input_is_empty("❯"))  # last line, no newline, nothing after
+        self.assertFalse(input_is_empty("❯"))  # no closing rule after it: the box's end is unseen
+        self.assertTrue(input_is_empty("❯\n──────"))
         self.assertFalse(input_is_empty("❯ hello"))
         self.assertEqual(input_text("❯ hello\u00a0"), "hello")
+
+    def test_blank_prompt_line_with_a_draft_below_is_not_empty(self):
+        # Shift+Enter: the first `❯` line is blank, the draft sits on a continuation line.
+        draft = IDLE.replace("\n❯ \n──", "\n❯ \n  my draft on line two\n──")
+        self.assertIn("my draft on line two", draft)
+        self.assertEqual(input_text(draft), "")  # input_text itself only reads the `❯` line
+        self.assertFalse(input_is_empty(draft))
+        two_lines = IDLE.replace("\n❯ \n──", "\n❯ \n  \n  second\n  third\n──")
+        self.assertFalse(input_is_empty(two_lines))
+        # a draft that starts on the `❯` line is not empty either
+        self.assertFalse(input_is_empty(TYPED))
+
+    def test_blank_lines_between_prompt_and_closing_rule_are_still_empty(self):
+        rule = "─" * 10
+        for between in ("", "\n", "\n   \n", "\n\u00a0\n\n  \t\n"):
+            screen = "⏺ DONE\n" + rule + "\n❯ \n" + between + rule + "\n  status\n"
+            self.assertTrue(input_is_empty(screen), repr(between))
+        self.assertTrue(input_is_empty(IDLE))
+
+    def test_blank_prompt_line_without_a_closing_rule_is_not_empty(self):
+        rule = "─" * 10
+        self.assertFalse(input_is_empty("⏺ DONE\n" + rule + "\n❯ \n"))
+        self.assertFalse(input_is_empty("⏺ DONE\n" + rule + "\n❯ "))
+        self.assertFalse(input_is_empty("⏺ DONE\n" + rule + "\n❯ \n  spike-session\n  ⏵⏵ auto mode on\n"))
+        self.assertFalse(input_is_empty("❯ \n\n\n"))
+        # a rule ABOVE the prompt line is the opening rule, not the closing one
+        self.assertFalse(input_is_empty(IDLE.split("\n──")[0] + "\n──────────\n❯ \n  status\n"))
+        # an indented rule-like line is not a rule (a line must start with `─`)
+        self.assertFalse(input_is_empty("❯ \n  ──────\n  status\n"))
 
     def test_menu_and_working_detection(self):
         self.assertTrue(menu_open(MENU))
@@ -253,6 +283,26 @@ class ContinuePaneTests(unittest.TestCase):
         cmux, run = _cmux(screens=[WORKING])
         self.assertEqual(self._continue(cmux), "working")
         self.assertEqual(run.steps(), ["read"])
+
+    def test_blank_prompt_line_with_a_draft_below_is_skipped_and_nothing_is_sent(self):
+        draft = IDLE.replace("\n❯ \n──", "\n❯ \n  my draft on line two\n──")
+        cmux, run = _cmux(screens=[draft])
+        self.assertEqual(self._continue(cmux), "skipped-input")
+        self.assertEqual(run.steps(), ["read"])
+        self.assertEqual(self.sleeps, [])
+
+    def test_blank_prompt_line_without_a_closing_rule_is_skipped_and_nothing_is_sent(self):
+        cut = IDLE.split("\n❯ \n")[0] + "\n❯ \n"  # the screen ends right after the `❯` line
+        self.assertTrue(cut.endswith("❯ \n"))
+        cmux, run = _cmux(screens=[cut])
+        self.assertEqual(self._continue(cmux), "skipped-input")
+        self.assertEqual(run.steps(), ["read"])
+
+    def test_draft_below_a_blank_prompt_line_after_escape_is_skipped(self):
+        draft = IDLE.replace("\n❯ \n──", "\n❯ \n  my draft on line two\n──")
+        cmux, run = _cmux(screens=[MENU, draft])
+        self.assertEqual(self._continue(cmux), "skipped-input")
+        self.assertEqual(run.steps(), ["read", "key:escape", "read"])
 
     def test_pane_without_prompt_line_is_skipped(self):
         cmux, run = _cmux(screens=["some output\nno input box here\n"])

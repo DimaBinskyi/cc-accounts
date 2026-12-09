@@ -21,6 +21,7 @@ from ccaccounts.paths import CMUX_BIN
 _TIMEOUT = 20
 _KEYS = ("enter", "escape")
 _PROMPT = "❯"
+_RULE = "─"
 _MENU_MARK = "Stop and wait for limit to reset"
 _WORKING_MARK = "esc to interrupt"
 _WORD = "continue"
@@ -63,21 +64,41 @@ class Cmux:
         return self._call(["notify", "--title", title, "--body", body]) is not None
 
 
+def _last_prompt(lines: List[str]) -> Optional[int]:
+    """Index of the last line that starts with `❯`: the input box. Earlier ones
+    are the person's earlier messages."""
+    found = None
+    for i, line in enumerate(lines):
+        if line.startswith(_PROMPT):
+            found = i
+    return found
+
+
 def input_text(screen: str) -> Optional[str]:
     """What follows the `❯` on the last line that starts with it, stripped (an
-    empty prompt gives ""). None when no line starts with `❯`. The last such line
-    is the input box; earlier ones are the person's earlier messages."""
-    found = None
-    for line in screen.split("\n"):
-        if line.startswith(_PROMPT):
-            found = line
-    if found is None:
-        return None
-    return found[len(_PROMPT):].strip()
+    empty prompt gives ""). None when no line starts with `❯`."""
+    lines = screen.split("\n")
+    at = _last_prompt(lines)
+    return None if at is None else lines[at][len(_PROMPT):].strip()
 
 
 def input_is_empty(screen: str) -> bool:
-    return input_text(screen) == ""
+    """True only when the input box is seen to be empty: nothing after the last
+    `❯`, and nothing but blank lines between it and the closing rule (the next
+    line that starts with `─`). A draft that goes on below a blank first line
+    (Shift+Enter) is therefore not empty. With no `❯` line, or no closing rule
+    after it, the end of the box is unseen and the answer is False: not typing
+    is the safe side."""
+    lines = screen.split("\n")
+    at = _last_prompt(lines)
+    if at is None or lines[at][len(_PROMPT):].strip() != "":
+        return False
+    for line in lines[at + 1:]:
+        if line.startswith(_RULE):
+            return True
+        if line.strip() != "":
+            return False
+    return False
 
 
 def menu_open(screen: str) -> bool:
@@ -91,8 +112,8 @@ def is_working(screen: str) -> bool:
 def continue_pane(cmux: Cmux, surface: str, sleep=time.sleep) -> str:
     """Types `continue` and Enter into a pane that is stalled on a limit.
 
-    Returns "typed", "skipped-input" (the person's own text is on the input
-    line), "working", "menu" (the limit menu would not close) or "gone" (no
+    Returns "typed", "skipped-input" (the person's own text is in the input box,
+    or the box cannot be seen to be empty), "working", "menu" (the limit menu would not close) or "gone" (no
     screen, or a cmux call failed)."""
     screen = cmux.screen(surface)
     if screen == "":

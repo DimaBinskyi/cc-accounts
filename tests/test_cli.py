@@ -293,6 +293,18 @@ class StatusTests(CliTestCase):
         self.edit_settings(lambda s: setattr(s, "auto", False))
         self.assertEqual(self.ok("status").splitlines()[-1], "automatic: off · lock: none · last switch: none")
 
+    def test_a_switch_from_another_day_carries_its_date(self):
+        yesterday = {"from": "kz", "to": "pers", "reason": "wall"}
+        for at, shown in ((ts(2026, 12, 8, 18, 35), "2026-12-08 18:35"),       # yesterday
+                          (ts(2026, 12, 8, 23, 59), "2026-12-08 23:59"),       # one minute before today
+                          (ts(2026, 12, 9, 0, 0), "00:00"),                     # the first minute of today
+                          (ts(2026, 12, 9, 20, 0), "20:00")):                   # now
+            self.edit_state(lambda st: setattr(st, "last_switch", dict(yesterday, at=at)))
+            expected = "automatic: on · lock: none · last switch: %s kz → pers (wall)" % shown
+            self.assertEqual(self.ok("status").splitlines()[-1], expected)
+        self.edit_state(lambda st: setattr(st, "last_switch", dict(yesterday, at=ts(2026, 12, 8, 18, 35))))
+        self.assertIn("last switch: 2026-12-08 18:35 kz → pers (wall)", self.ok("usage").splitlines()[2])
+
     def test_no_accounts_yet(self):
         store.save_settings(self.p, Settings(accounts=[]))
         self.assertEqual(self.ok("status"), "no accounts yet; add one with: acct add <name>\n"
@@ -369,8 +381,10 @@ class UseTests(CliTestCase):
         self.assertEqual(store.last_switches(self.p, 1)[0]["reason"], "manual")
 
     def test_use_the_account_already_in_use(self):
+        self.assertFalse(self.state().hold_back)
         self.assertEqual(self.ok("use", "kz"), "already on kz\n")
         self.assertEqual(self.live_uuid(), KZ)
+        self.assertTrue(self.state().hold_back)             # it is the owner's choice either way
 
     def test_use_forgets_what_it_knew_about_the_account(self):
         self.edit_state(lambda st: st.out_until.update({"pers": NOW + 3000, "kz": NOW + 99}))
@@ -458,8 +472,10 @@ class PauseResumeLockTests(CliTestCase):
         self.assertNotIn("🔒", self.bar_conf_lines()[1])
 
     def test_lock_the_account_in_use(self):
+        self.assertFalse(self.state().hold_back)
         self.assertEqual(self.ok("lock", "kz"), "already on kz\nlocked on kz\n")
         self.assertEqual(self.settings().lock, "kz")
+        self.assertTrue(self.state().hold_back)
 
     def test_lock_forgets_what_it_knew_about_the_account(self):
         self.edit_state(lambda st: st.out_until.update({"pers": NOW + 3000}))
@@ -642,8 +658,21 @@ class LoginTests(CliTestCase):
         self.assertEqual(self.fails("login", "kz"), "the sign-in produced no usable login; nothing was changed")
         self.assertEqual(self.state().relogin, ["kz", "pers"])
 
+    def test_login_passes_sso_to_the_sign_in(self):
+        self.signed_in = (login(PERS, "pers-2", ts(2027, 2, 1), sub="max"), PERS_ID)
+        self.ok("login", "pers", "--sso")
+        self.ok("login", "--sso", "pers")
+        self.ok("login", "pers")
+        self.assertEqual([(c["email"], c["sso"]) for c in self.sign_in_calls],
+                         [("pers@example.com", True), ("pers@example.com", True), ("pers@example.com", False)])
+
     def test_wrong_arguments(self):
-        self.assertEqual(self.fails("login"), "usage: acct login <name>")
+        usage = "usage: acct login <name> [--sso]"
+        self.assertEqual(self.fails("login"), usage)
+        self.assertEqual(self.fails("login", "kz", "pers"), usage)
+        self.assertEqual(self.fails("login", "kz", "--email", "x@example.com"), usage)    # only `add` takes it
+        self.assertEqual(self.fails("login", "kz", "--bogus"), usage)
+        self.assertEqual(self.fails("login", "--sso"), usage)
         self.assertEqual(self.sign_in_calls, [])
 
 
@@ -759,6 +788,11 @@ class ErrorTests(CliTestCase):
         with mock.patch.object(swap, "switch_to", side_effect=SwapError("the swap did not happen", retry=True)):
             self.assertEqual(self.fails("use", "pers"), "the swap did not happen; try again in a moment")
 
+    def test_the_retry_hint_is_not_doubled(self):
+        for message in ("the login is due; Try Again once it is renewed", "wait, TRY AGAIN later"):
+            with mock.patch.object(swap, "switch_to", side_effect=SwapError(message, retry=True)):
+                self.assertEqual(self.fails("use", "pers"), message)
+
     def test_a_swap_error_that_needs_attention(self):
         with mock.patch.object(swap, "switch_to", side_effect=SwapError("the swap did not happen", retry=False)):
             self.assertEqual(self.fails("use", "pers"), "the swap did not happen")
@@ -768,8 +802,7 @@ class ErrorTests(CliTestCase):
             if (service, account) == (PARK_SERVICE, PERS):
                 raise KeychainError("reading keychain service %r failed (simulated)" % service)
         self.kc.before_read = fail
-        self.assertEqual(self.fails("use", "pers"),
-                         "the parked login of pers could not be read; try again later; try again in a moment")
+        self.assertEqual(self.fails("use", "pers"), "the parked login of pers could not be read; try again later")
         self.assertEqual(self.state().active, "kz")
 
     def test_a_keychain_error(self):

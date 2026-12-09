@@ -127,6 +127,8 @@ def _take_by_hand(ctx: Ctx, work: Work, account: Account) -> None:
         ctx.say("new account %s added last: it is the login signed in by hand" % adopted[len("added:"):])
     done = swap.switch_to(ctx.p, ctx.kc, work.s, work.st, account.name, "manual", work.now,
                           at_wall=True, sleep=ctx.sleep)
+    if done.get("noop"):
+        work.st.hold_back = True                      # switch_to sets it when it switches; this is the same choice
     ctx.say(("already on %s" if done.get("noop") else "now on %s") % account.name)
     work.st.out_until.pop(account.name, None)
     readings.forget_limits(ctx.p, account.email)
@@ -191,11 +193,14 @@ def _marks(s: Settings, st: State, account: Account, now: int) -> List[str]:
     return marks
 
 
-def _summary(s: Settings, st: State) -> str:
+def _summary(s: Settings, st: State, now: int) -> str:
     last = st.last_switch
     if isinstance(last, dict) and isinstance(last.get("at"), (int, float)):
-        text = "%s %s → %s (%s)" % (_stamp("%H:%M", last["at"]), last.get("from") or "?",
-                                    last.get("to") or "?", last.get("reason") or "?")
+        at = last["at"]
+        # HH:MM alone says "today"; a switch from another (local) day carries its date.
+        when = _stamp("%H:%M", at) if _stamp("%Y-%m-%d", at) == _stamp("%Y-%m-%d", now) \
+            else _stamp("%Y-%m-%d %H:%M", at)
+        text = "%s %s → %s (%s)" % (when, last.get("from") or "?", last.get("to") or "?", last.get("reason") or "?")
     else:
         text = "none"
     return "automatic: %s · lock: %s · last switch: %s" % ("on" if s.auto else "off", s.lock or "none", text)
@@ -224,7 +229,7 @@ def status_view(p: Paths, kc, s: Settings, st: State, now: int) -> Tuple[List[st
         line = "%s %s %s" % ("▶" if st.active == account.name else " ", str(number).rjust(index_width),
                              "  ".join(cell.ljust(width) for cell, width in zip(row, widths)))
         lines.append((line + "".join("  " + mark for mark in extra)).rstrip())
-    return lines, _summary(s, st)
+    return lines, _summary(s, st, now)
 
 
 def _load(ctx: Ctx) -> Tuple[Settings, State]:
@@ -375,13 +380,14 @@ def _label(ctx: Ctx, args: List[str]) -> int:
 
 # --------------------------------------------------------------------------- add, login, remove
 
-def _parse_add(args: List[str]) -> Tuple[str, Optional[str], bool]:
+def _parse_sign_in(args: List[str], email_allowed: bool) -> Tuple[str, Optional[str], bool]:
+    """`<name> [--email ADDR] [--sso]` in any order (`--email` only when `email_allowed`)."""
     name, email, sso = None, None, False
     rest = iter(args)
     for arg in rest:
         if arg == "--sso":
             sso = True
-        elif arg == "--email":
+        elif arg == "--email" and email_allowed:
             email = next(rest, None)
             if email is None or email.startswith("-"):
                 raise UsageError()
@@ -395,7 +401,7 @@ def _parse_add(args: List[str]) -> Tuple[str, Optional[str], bool]:
 
 
 def _add(ctx: Ctx, args: List[str]) -> int:
-    name, email, sso = _parse_add(args)
+    name, email, sso = _parse_sign_in(args, email_allowed=True)
     before = store.load_settings(ctx.p)
     store.check_name(before, name)                    # a bad name must not cost a browser sign-in
     new_login, identity = ctx.sign_in(ctx.p, ctx.kc, before.claude_bin, email, sso)     # no lock held
@@ -412,10 +418,10 @@ def _add(ctx: Ctx, args: List[str]) -> int:
 
 
 def _login(ctx: Ctx, args: List[str]) -> int:
-    (name,) = _args(args, 1)
+    name, _, sso = _parse_sign_in(args, email_allowed=False)
     before = store.load_settings(ctx.p)
     account = store.account(before, name)
-    new_login, identity = ctx.sign_in(ctx.p, ctx.kc, before.claude_bin, account.email, False)   # no lock held
+    new_login, identity = ctx.sign_in(ctx.p, ctx.kc, before.claude_bin, account.email, sso)   # no lock held
     with _changing(ctx) as work:
         account = store.account(work.s, name)
         if new_login.get("accountUuid") != account.uuid:
@@ -488,7 +494,7 @@ COMMANDS: Dict[str, Command] = {
     "rename": Command(_rename, "rename <old> <new>", "give an account another short name"),
     "label": Command(_label, "label <name> <text>...", "change the label shown for an account"),
     "add": Command(_add, "add <name> [--email ADDR] [--sso]", "sign in to one more account (opens the browser)"),
-    "login": Command(_login, "login <name>", "sign in again to renew an account's login"),
+    "login": Command(_login, "login <name> [--sso]", "sign in again to renew an account's login"),
     "remove": Command(_remove, "remove <name>", "forget an account and its parked login"),
     "usage": Command(_usage, "usage", "the status and the last five switches"),
     "watch": Command(_watch, "watch", "run the watcher (what the launch agent runs)"),
@@ -525,7 +531,8 @@ def _error_line(error: BaseException) -> str:
     if isinstance(error, store.StoreBusy):
         return "another acct command or the watcher is busy; try again"
     if isinstance(error, swap.SwapError):
-        return str(error) + ("; try again in a moment" if error.retry else "")
+        text = str(error)
+        return text + "; try again in a moment" if error.retry and "try again" not in text.lower() else text
     if isinstance(error, (KeychainError, SignInError, ValueError, OSError)):
         return str(error)
     if isinstance(error, KeyboardInterrupt):

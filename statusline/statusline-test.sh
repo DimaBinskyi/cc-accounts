@@ -106,7 +106,7 @@ run "broken JSON" 160 '{"model": '
 
 # ── whose numbers are they? ──────────────────────────────────────────────────
 check() {  # check <title> <reading as jq edit> <expected record of account a>
-  printf '%s' "$full" | jq -c "$2" | env COLUMNS=160 STATUSLINE_STATE_DIR="$tmp/own" STATUSLINE_IDENTITY_FILE="$tmp/id.json" \
+  printf '%s' "$full" | jq -c --arg id "${CHECK_SID:-test-123}" "$2 | .session_id = \$id" | env COLUMNS=160 STATUSLINE_STATE_DIR="$tmp/own" STATUSLINE_IDENTITY_FILE="$tmp/id.json" \
     STATUSLINE_ACCOUNTS_CONF="$tmp/none" "${runner[@]}" "$script" > /dev/null 2>&1
   local got; got=$(cat "$tmp/own/acct/a@example.com" 2>/dev/null)
   if [ "$got" = "$3" ]; then printf 'ok      %s\n' "$1"; else fails=$((fails + 1)); printf '\033[31mFAILED  %s: record is "%s", expected "%s"\033[0m\n' "$1" "$got" "$3"; fi
@@ -120,9 +120,14 @@ check "a reading from another account does not overwrite the signed-in account" 
 check "the same window with a higher number is taken" \
   ".rate_limits = {five_hour: {used_percentage: 61, resets_at: $((now + 3000))}, seven_day: {used_percentage: 21, resets_at: $((now + 300000))}}" \
   "61 $((now + 3000)) 21 $((now + 300000))"
-check "the same window with a lower number (a pane that was idle) is ignored" \
+CHECK_SID=idle-pane   # a pane that was idle is another session, and its reading does not change
+check "the same window with a lower number from a pane's first run is ignored" \
   ".rate_limits = {five_hour: {used_percentage: 40, resets_at: $((now + 3000))}, seven_day: {used_percentage: 19, resets_at: $((now + 300000))}}" \
   "61 $((now + 3000)) 21 $((now + 300000))"
+check "the same window with a lower number (a pane that was idle, reading unchanged) is ignored" \
+  ".rate_limits = {five_hour: {used_percentage: 40, resets_at: $((now + 3000))}, seven_day: {used_percentage: 19, resets_at: $((now + 300000))}}" \
+  "61 $((now + 3000)) 21 $((now + 300000))"
+unset CHECK_SID
 echo "2 $((now + 17000)) 21 $((now + 300000))" > "$tmp/own/acct/a@example.com"
 check "a wrong 5-hour record heals when the weekly window proves the account" \
   ".rate_limits = {five_hour: {used_percentage: 88, resets_at: $((now + 3000))}, seven_day: {used_percentage: 22, resets_at: $((now + 300000))}}" \
@@ -236,6 +241,79 @@ expect "after it, the old numbers leave the mark in place" "$([ -f "$tmp/sg/sess
 go "$tmp/sg" "$(edit "$(reading 62 "$R5" 21 "$R7")")" CMUX_SURFACE_ID=s > /dev/null
 expect "then new numbers are credited" "$(cat "$tmp/sg/acct/a@example.com" 2>/dev/null)" "62 $R5 21 $R7"
 expect "then new numbers clear the mark" "$([ -e "$tmp/sg/sess/test-123.stale" ] && echo there || echo gone)" gone
+
+
+# ── fresh readings ───────────────────────────────────────────────────────────
+# A reading is fresh when it differs from the one the same session had on its previous run.
+# Inside one window a fresh reading replaces the record even when it is lower (the allowance of
+# an account can change); one that has not changed only raises it.
+printf '\n\033[1mfresh readings\033[0m\n'
+srun() {  # srun <state dir> <session id> <5h %> <5h reset> <week %> <week reset>: one run of that session
+  go "$1" "$(printf '%s' "$full" | jq -c --arg id "$2" "$(reading "$3" "$4" "$5" "$6") | .session_id = \$id")" > /dev/null
+}
+arec() { cat "$1/acct/a@example.com" 2>/dev/null; }
+rm -rf "$tmp/fr"; mkdir -p "$tmp/fr/acct"
+echo "50 $R5 20 $R7" > "$tmp/fr/acct/a@example.com"
+srun "$tmp/fr" pane-a 60 "$R5" 20 "$R7"
+expect "a first reading higher than the record raises it" "$(arec "$tmp/fr")" "60 $R5 20 $R7"
+srun "$tmp/fr" pane-a 8 "$R5" 20 "$R7"
+expect "the same window, the session's reading goes 60 to 8: the record shows 8" "$(arec "$tmp/fr")" "8 $R5 20 $R7"
+expect "the fresh lower reading is also the session's record" "$(nth "$(cat "$tmp/fr/sess/pane-a")" 2)" "8 $R5 20 $R7"
+
+echo "60 $R5 20 $R7" > "$tmp/fr/acct/a@example.com"
+srun "$tmp/fr" pane-b 30 "$R5" 20 "$R7"
+expect "a session's first run ever with a lower number leaves the record alone" "$(arec "$tmp/fr")" "60 $R5 20 $R7"
+srun "$tmp/fr" pane-b 30 "$R5" 20 "$R7"
+expect "an unchanged reading, lower than the record written by another session, does not lower it" "$(arec "$tmp/fr")" "60 $R5 20 $R7"
+srun "$tmp/fr" pane-b 30 "$R5" 20 "$R7"
+expect "and not on a third run either" "$(arec "$tmp/fr")" "60 $R5 20 $R7"
+
+echo "60 $R5 20 $R7" > "$tmp/fr/acct/a@example.com"
+srun "$tmp/fr" pane-c 60 "$R5" 20 "$R7"
+srun "$tmp/fr" pane-c 65 "$R5" 20 "$R7"
+expect "a fresh higher reading (60 to 65) raises the record" "$(arec "$tmp/fr")" "65 $R5 20 $R7"
+srun "$tmp/fr" pane-d 64 "$R5" 20 "$R7"
+srun "$tmp/fr" pane-d 65 "$R5" 20 "$R7"
+expect "a fresh reading equal to the record changes nothing" "$(arec "$tmp/fr")" "65 $R5 20 $R7"
+
+# the event that led to the rule: a week at 100 %, the next day the same week at 8 %
+rm -rf "$tmp/wk"; mkdir -p "$tmp/wk/acct"
+echo "40 $R5 100 $R7" > "$tmp/wk/acct/a@example.com"
+out=$(go "$tmp/wk" "$(edit "$(reading 40 "$R5" 100 "$R7")")" CMUX_SURFACE_ID=s)
+expect "the record at the weekly limit shows the limit" "$(arec "$tmp/wk")" "40 $R5 100 $R7"
+expect_has "the bar shows the week as blocked" "$(nth "$out" 2)" "week limit"
+out=$(go "$tmp/wk" "$(edit "$(reading 45 "$R5" 8 "$R7")")" CMUX_SURFACE_ID=s)
+expect "week 100 to 8 with the same reset time: the weekly part is 8, the 5-hour part follows its own rule (raised to 45)" \
+  "$(arec "$tmp/wk")" "45 $R5 8 $R7"
+expect_has "the bar now shows the week at 8 %" "$(nth "$out" 2)" "wk 8%"
+expect_lacks "the bar no longer shows the weekly limit" "$(nth "$out" 2)" "week limit"
+out=$(go "$tmp/wk" "$(edit "$(reading 45 "$R5" 8 "$R7")")" CMUX_SURFACE_ID=s)
+expect "the next run with the same reading changes nothing" "$(arec "$tmp/wk")" "45 $R5 8 $R7"
+echo "45 $R5 100 $R7" > "$tmp/wk/acct/a@example.com"
+go "$tmp/wk" "$(edit "$(reading 45 "$R5" 8 "$R7")")" CMUX_SURFACE_ID=s > /dev/null
+expect "an unchanged reading does not bring a weekly limit down, however old the record" "$(arec "$tmp/wk")" "45 $R5 100 $R7"
+
+# a session id that gets no session record is never fresh
+for id in '' '.hidden' 'foo.stale'; do
+  rm -rf "$tmp/nr"; mkdir -p "$tmp/nr/acct"
+  echo "60 $R5 20 $R7" > "$tmp/nr/acct/a@example.com"
+  srun "$tmp/nr" "$id" 20 "$R5" 20 "$R7"
+  srun "$tmp/nr" "$id" 8 "$R5" 20 "$R7"
+  expect "session id \"$id\" is never fresh: a lower reading does not replace the record" "$(arec "$tmp/nr")" "60 $R5 20 $R7"
+done
+
+# a fresh reading is still not credited when the stale mark covers it, or to an account it does not fit
+rm -rf "$tmp/fs"; mkdir -p "$tmp/fs/acct" "$tmp/fs/sess"
+echo "60 $R5 20 $R7" > "$tmp/fs/acct/a@example.com"
+srun "$tmp/fs" pane-e 61 "$R5" 21 "$R7"
+echo "10 $R5 5 $R7" > "$tmp/fs/acct/a@example.com"
+echo "7 $R5 5 $R7" > "$tmp/fs/sess/pane-e.stale"
+srun "$tmp/fs" pane-e 7 "$R5" 5 "$R7"
+expect "a fresh reading equal to the stale mark is still credited to nobody" "$(arec "$tmp/fs")" "10 $R5 5 $R7"
+echo "50 $R5 20 $R7" > "$tmp/fs/acct/a@example.com"
+srun "$tmp/fs" pane-f 3 "$((now + 17000))" 2 "$((now + 100000))"
+srun "$tmp/fs" pane-f 4 "$((now + 17000))" 3 "$((now + 100000))"
+expect "a fresh reading with other reset times is another account's: the signed-in record is untouched" "$(arec "$tmp/fs")" "50 $R5 20 $R7"
 
 printf '\n\033[1mmarks and note\033[0m\n'
 out=$(go "$tmp/mk" "$full" STATUSLINE_ACCOUNTS_CONF="$tmp/marks.conf")

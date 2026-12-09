@@ -130,7 +130,7 @@ wide_extra() {  # wide_extra <text>: sets WIDE to the columns the text takes bey
 # or to one ending in ".stale" (the switcher's marks) gets no record.
 sess_dir="$STATE_DIR/sess"
 sid=${session_id:-}; sid=${sid//[^A-Za-z0-9._@-]/_}   # what clean() does, without a subshell
-sess_ok=""; sess_reading=""
+sess_ok=""; sess_reading=""; fresh=""
 case "$sid" in ''|.*|*.stale) ;; *) sess_ok=1 ;; esac
 if [ -n "$sess_ok" ]; then
   s5p=-; s5t=0; s7p=-; s7t=0
@@ -139,6 +139,12 @@ if [ -n "$sess_ok" ]; then
   isnum "${r7_pct:-}" && s7p=$r7_pct
   isnum "${r7_reset:-}" && s7t=$r7_reset
   sess_reading="$s5p $s5t $s7p $s7t"
+  # A reading is fresh when it differs from the one this session had on its previous run (line 2
+  # of its record, read before the record is rewritten): a reading only changes when the session
+  # received a new response. No previous record, or no change: not fresh.
+  s_prev=""
+  [ -f "$sess_dir/$sid" ] && { read -r s_prev; read -r s_prev; } 2>/dev/null < "$sess_dir/$sid"
+  [ -n "$s_prev" ] && [ "$s_prev" != "$sess_reading" ] && fresh=1
   s_surface=${CMUX_SURFACE_ID:-}; s_surface=${s_surface//[$'\t\r\n']/}
   s_path=${tpath:-}; s_path=${s_path//[$'\t\r\n']/}
   s_cache=0; isnum "${cache_exp:-}" && s_cache=$cache_exp
@@ -252,14 +258,16 @@ if [ -n "$owner" ]; then
   [ -f "$acct_dir/$owner" ] && read -r o5p o5t o7p o7t < "$acct_dir/$owner"
   isnum "$o5p" || o5p=0; isnum "$o5t" || o5t=0; isnum "$o7p" || o7p=0; isnum "$o7t" || o7t=0
   n5p=$o5p; n5t=$o5t; n7p=$o7p; n7t=$o7t
-  # another window replaces the one on record; inside one window usage only grows
+  # another window replaces the one on record; inside one window usage only grows, unless the
+  # reading is fresh (the session got a new response): then it is the newest information there
+  # is, and replaces the record even when lower (an account's allowance can change)
   if [ -n "$live5" ]; then
     if [ "$r5_reset" != "$o5t" ]; then n5p=$r5_pct; n5t=$r5_reset
-    elif [ "$r5_pct" -gt "$o5p" ]; then n5p=$r5_pct; fi
+    elif [ -n "$fresh" ] || [ "$r5_pct" -gt "$o5p" ]; then n5p=$r5_pct; fi
   fi
   if [ -n "$live7" ]; then
     if [ "$r7_reset" != "$o7t" ]; then n7p=$r7_pct; n7t=$r7_reset
-    elif [ "$r7_pct" -gt "$o7p" ]; then n7p=$r7_pct; fi
+    elif [ -n "$fresh" ] || [ "$r7_pct" -gt "$o7p" ]; then n7p=$r7_pct; fi
   fi
   if [ "$n5p $n5t $n7p $n7t" != "$o5p $o5t $o7p $o7t" ]; then
     printf '%s %s %s %s\n' "$n5p" "$n5t" "$n7p" "$n7t" > "$acct_dir/.tmp.$$" 2>/dev/null &&

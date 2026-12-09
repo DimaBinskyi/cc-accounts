@@ -34,6 +34,16 @@ Keys of `State.notified` (value: epoch seconds when set). "Once" always means on
     retry-said:<name>:<message>         that retry was logged (once per episode and message)
     all-out                             "All accounts are out" told; dropped when one is back
     cont:<session_id>:<at>              that stall was queued for `continue` or reported; pruned after 24 h
+    version-unreadable                  "Claude Code's version could not be read" told; dropped when it reads
+    unsent:<key>                        the notice of <key> could not be sent and that was logged; pruned
+                                        after 300 s, so a notice that keeps failing is logged that often
+
+A once-only key is set only when its notification went out: a failed one is tried again on the next
+tick. `State.failed_sends` counts the notifications that failed in a row; from three on, the status
+bar's note says "cmux unreachable" until one goes out or a pane answers.
+
+With automatic switching off (`Settings.auto`) nothing is queued and nothing is typed (Ruling R24);
+adopting a hand login, parking a renewed login, the notifications and the status bar file go on.
 """
 import contextlib
 import copy
@@ -69,6 +79,11 @@ COST_DELAY = 600             # the target's numbers this long after a switch go 
 RETRY_NOTICE_AFTER = 300
 CONT_KEY_TTL = DAY
 DAMAGED_NOTICE_EVERY = 3600
+FAILING_NOTICE_EVERY = 3600  # "The account watcher is failing", while every tick raises
+SPEND_SETTLE = 120           # after a switch, "can spend paid credits" is unknown this long (Ruling R25)
+IDENTITY_RECHECK = 120       # after a switch, the identity in .claude.json is checked this long
+STORAGE_CHECK_BEFORE_SWITCH = 60   # an automatic switch runs the version check when it is older than this
+UNSENT_LOG_EVERY = 300       # a once-only notice that could not be sent is logged at most this often
 LOGIN_NOTICE_DAYS = (7, 2)   # notice stages, least urgent first
 LOCK_TIMEOUT = 10.0          # waiting for the store lock
 
@@ -87,6 +102,8 @@ _SECRET_LIKE = re.compile(r"sk-ant-[A-Za-z0-9_-]+|[0-9a-fA-F]{64,}")
 # When "Account files are damaged" was last told. The state file cannot be read then, so this lives
 # in memory (per watcher process).
 _damaged_notified_at = None  # type: Optional[int]
+# When "The account watcher is failing" was last told; None after a tick that ran through.
+_failing_notified_at = None  # type: Optional[int]
 
 
 # --------------------------------------------------------------------------- whose stall
@@ -97,6 +114,15 @@ def _switched_at(st: State) -> int:
     if isinstance(at, bool) or not isinstance(at, (int, float)):
         return 0
     return int(at)
+
+
+def _can_spend(p: Paths, st: State, now: int) -> Optional[bool]:
+    """`readings.can_spend`, except that it is unknown (None) for SPEND_SETTLE seconds after a switch:
+    the swap removes Claude Code's note, and a late answer to the previous account can write it back."""
+    switched = _switched_at(st)
+    if switched and now - switched < SPEND_SETTLE:
+        return None
+    return readings.can_spend(p)
 
 
 def stall_owner(stall: Stall, s: Settings, st: State, limits: Dict[str, Limits]) -> Optional[str]:
@@ -168,7 +194,7 @@ def _snapshot(p: Paths, seen: _Seen, s: Settings, st: State, now: int) -> Tuple[
         hold_back=st.hold_back,
         last_auto_switch_at=st.last_auto_switch_at,
         active_stalled=bool(mine),
-        active_can_spend=readings.can_spend(p) is True,
+        active_can_spend=_can_spend(p, st, now) is True,
         any_warm_cache=any(x.cache_expires_at > now for x in seen.sessions),
         th5=s.th5,
         th7=s.th7,
@@ -227,10 +253,11 @@ def _claude_version(claude_bin: str) -> str:
 # --------------------------------------------------------------------------- tick
 
 def tick(p: Paths, kc, cmux, now: int, claude_version: Optional[Callable[[], str]] = None, *,
-         sleep=time.sleep) -> List[str]:
+         sleep=time.sleep, clock: Optional[Callable[[], float]] = None) -> List[str]:
     """One round of the watcher under the store lock. Returns one line per thing it did.
     `claude_version` returns Claude Code's version (default: `<claude_bin> --version`); `sleep` is
-    used for every wait inside a swap or while typing."""
+    used for every wait inside a swap or while typing; `clock` gives the time a swap ended (None:
+    `now`), from which the wait before `continue` is counted."""
     global _damaged_notified_at
     try:
         with store.locked(p, timeout=LOCK_TIMEOUT):
@@ -240,7 +267,7 @@ def tick(p: Paths, kc, cmux, now: int, claude_version: Optional[Callable[[], str
             except ValueError as error:
                 return _damaged(cmux, str(error), now)
             _damaged_notified_at = None
-            return _Tick(p, kc, cmux, now, s, st, claude_version, sleep).run()
+            return _Tick(p, kc, cmux, now, s, st, claude_version, sleep, clock).run()
     except store.StoreBusy:
         return ["store busy, skipped"]
 
@@ -257,15 +284,34 @@ def _damaged(cmux, message: str, now: int) -> List[str]:
     return lines
 
 
+def _failing(cmux, now: int) -> List[str]:
+    """A tick raised: tell once per hour while it keeps raising (the state may be what fails, so the
+    time lives in memory, like the damaged-file notice)."""
+    global _failing_notified_at
+    if _failing_notified_at is not None and now - _failing_notified_at < FAILING_NOTICE_EVERY:
+        return []
+    _failing_notified_at = now
+    body = "The account watcher is failing: see watcher.log"
+    return [("notified: " if _send(cmux, body) else "notify failed: ") + body]
+
+
+def _ticked() -> None:
+    global _failing_notified_at
+    _failing_notified_at = None
+
+
 class _Tick:
     """The steps of one tick, in order (see `run`). Holds the loaded settings and state."""
 
     def __init__(self, p: Paths, kc, cmux, now: int, s: Settings, st: State,
-                 claude_version: Optional[Callable[[], str]], sleep) -> None:
+                 claude_version: Optional[Callable[[], str]], sleep,
+                 clock: Optional[Callable[[], float]] = None) -> None:
         self.p, self.kc, self.cmux, self.now = p, kc, cmux, now
         self.s, self.st = s, st
         self.claude_version = claude_version
         self.sleep = sleep
+        self.clock = clock
+        self.tried = set()  # type: Set[str]
         self.lines = []  # type: List[str]
         self.action = None  # type: Optional[rules.Action]
         self._saved = (copy.deepcopy(s), copy.deepcopy(st))
@@ -282,6 +328,7 @@ class _Tick:
             return self.lines
         parked = swap.read_parked(self.kc, self.s)
         self.park_renewed(live, parked)            # 2
+        self.check_identity(live, parked)          # 2
         ends = self.check_logins(parked)           # 3
         seen = _look(self.p, self.s, self.now)
         self.mark_walls(seen)                      # 4
@@ -299,14 +346,43 @@ class _Tick:
     def say(self, line: str) -> None:
         self.lines.append(line)
 
-    def notify(self, body: str) -> None:
-        self.say(("notified: " if _send(self.cmux, body) else "notify failed: ") + body)
+    def send(self, body: str) -> bool:
+        """One notification. Counts the sends that failed in a row (the status bar says "cmux
+        unreachable" from store.CMUX_UNREACHABLE_AFTER on); a success sets the count back."""
+        sent = _send(self.cmux, body)
+        self.cmux_reached(sent)
+        return sent
 
-    def notify_once(self, key: str, body: str) -> None:
+    def cmux_reached(self, reached: bool) -> None:
+        count = self.st.failed_sends
+        count = count if isinstance(count, int) and not isinstance(count, bool) else 0
+        self.st.failed_sends = 0 if reached else count + 1
+
+    def notify(self, body: str) -> bool:
+        sent = self.send(body)
+        self.say(("notified: " if sent else "notify failed: ") + body)
+        return sent
+
+    def notify_once(self, key: str, body: str, also: Iterable[str] = ()) -> bool:
+        """Tell `body` unless `key` is set. The key (and the keys in `also`) is set only once the
+        notification went out: a failed one is tried again on the next tick, and logged at most once
+        per UNSENT_LOG_EVERY seconds. Returns whether it is told by now."""
         if key in self.st.notified:
-            return
-        self.st.notified[key] = self.now
-        self.notify(body)
+            return True
+        if key in self.tried:                   # one try per tick
+            return False
+        self.tried.add(key)
+        if self.send(body):
+            for done in [key] + list(also):
+                self.st.notified[done] = self.now
+            self.st.notified.pop("unsent:" + key, None)
+            self.say("notified: " + body)
+            return True
+        unsent = "unsent:" + key
+        if self.now - self.st.notified.get(unsent, self.now - UNSENT_LOG_EVERY) >= UNSENT_LOG_EVERY:
+            self.st.notified[unsent] = self.now
+            self.say("notify failed: " + body)
+        return False
 
     def save(self) -> None:
         """Write settings and state, each only when it changed since it was loaded or last saved."""
@@ -334,32 +410,36 @@ class _Tick:
 
     def queue(self, stalls: Iterable[Stall], due_of: Callable[[Stall], int], seen: _Seen) -> None:
         """Queue `continue` for every stall not queued before, at most one entry per session, never
-        for a session that is no longer the one in its pane. A stall outside cmux gets one notice."""
+        for a session that is no longer the one in its pane. A stall outside cmux gets one notice.
+        With automatic switching off nothing is queued (Ruling R24): the tool types nothing."""
         queued = {e.get("session_id") for e in self.st.continue_queue if isinstance(e, dict)}
-        outside = False
+        outside = []
         for x in stalls:
             if x.session_id in queued or x.session_id in seen.superseded:
                 continue
             key = "cont:%s:%d" % (x.session_id, x.at)
             if key in self.st.notified:
                 continue
-            self.st.notified[key] = self.now
             if not x.surface:
-                outside = True
+                outside.append(key)
                 continue
+            if not self.s.auto:
+                continue
+            self.st.notified[key] = self.now
             due = max(due_of(x), self.typing_from())
             self.st.continue_queue.append({"surface": x.surface, "transcript": x.transcript,
                                            "session_id": x.session_id, "at": x.at, "due": due, "tries": 0})
             queued.add(x.session_id)
             self.say("continue queued for session %s in %d s" % (x.session_id, due - self.now))
         if outside:
-            self.notify("A session outside cmux is waiting: type continue")
+            # The keys of these stalls are set once the notice went out; until then it is tried again.
+            self.notify_once(outside[0], "A session outside cmux is waiting: type continue", also=outside[1:])
 
     # --- 1: Claude Code version ----------------------------------------------------------
 
-    def check_version(self) -> None:
+    def check_version(self, force: bool = False) -> None:
         notified = self.st.notified
-        if 0 <= self.now - notified.get("version-check-at", 0) < VERSION_CHECK_EVERY:
+        if not force and 0 <= self.now - notified.get("version-check-at", 0) < VERSION_CHECK_EVERY:
             return
         notified["version-check-at"] = self.now
         try:
@@ -371,7 +451,11 @@ class _Tick:
             version = ""
         if not isinstance(version, str) or not version.strip():
             self.say("Claude Code version could not be read; next try in %d min" % (VERSION_CHECK_EVERY // 60))
+            # Without the version the storage check never runs: the owner must know.
+            self.notify_once("version-unreadable", 'Claude Code\'s version could not be read: run "acct install"')
             return
+        notified.pop("version-unreadable", None)
+        notified.pop("unsent:version-unreadable", None)
         version = version.strip()
         if version == self.st.verified_version:
             return
@@ -390,8 +474,9 @@ class _Tick:
             self.notify_once("auto-off-version:" + version,
                              "Claude Code updated: automatic switching is off (%s)" % problems[0])
             return
-        self.st.verified_version = version
-        self.notify_once("version:" + version, "Claude Code %s: login storage unchanged" % version)
+        # Verified once the owner was told; a notice that did not go out is tried at the next check.
+        if self.notify_once("version:" + version, "Claude Code %s: login storage unchanged" % version):
+            self.st.verified_version = version
 
     # --- 2: a login made by hand ---------------------------------------------------------
 
@@ -429,8 +514,26 @@ class _Tick:
             self.say("the renewed login of %s could not be parked: %s" % (account.name, error))
             return
         if renewed:
-            parked[account.uuid] = {"claudeAiOauth": live["claudeAiOauth"]}   # what is parked now
+            before = parked.get(account.uuid)
+            parked[account.uuid] = dict(before if isinstance(before, dict) else {},
+                                        claudeAiOauth=live["claudeAiOauth"])   # what is parked now
             self.say("parked the renewed login of %s" % account.name)
+
+    def check_identity(self, live, parked: Dict[str, object]) -> None:
+        """For IDENTITY_RECHECK seconds after a switch: a session that wrote its own identity back
+        into .claude.json after the swap's checks leaves the login of the account in use beside
+        another account's identity. Put the parked identity back."""
+        switched = _switched_at(self.st)
+        account = self.account(self.st.active)
+        if not switched or self.now - switched >= IDENTITY_RECHECK or account is None:
+            return
+        try:
+            put_back = swap.put_identity_back(self.p, account, live, parked.get(account.uuid), self.sleep)
+        except (OSError, ValueError) as error:
+            self.say("the identity of %s could not be put back: %s" % (account.name, type(error).__name__))
+            return
+        if put_back:
+            self.say("identity put back for %s" % account.name)
 
     # --- 3: when logins end --------------------------------------------------------------
 
@@ -454,12 +557,10 @@ class _Tick:
             if not stages:
                 continue
             keys = ["login%d:%s:%d" % (days, a.name, end) for days in stages]
-            if keys[-1] in st.notified:          # the most urgent stage reached is told already
-                continue
-            for key in keys:                     # one notice, even when two stages are reached at once
-                st.notified.setdefault(key, self.now)
-            self.notify("Login of %s ends in %s (%s): acct login %s" % (
-                a.name, _days_text(end - self.now), time.strftime("%Y-%m-%d %H:%M", time.localtime(end)), a.name))
+            # One notice for the most urgent stage reached, even when two stages are reached at once.
+            self.notify_once(keys[-1], "Login of %s ends in %s (%s): acct login %s" % (
+                a.name, _days_text(end - self.now), time.strftime("%Y-%m-%d %H:%M", time.localtime(end)), a.name),
+                also=[k for k in keys[:-1] if k not in st.notified])
         return ends
 
     # --- 4: walls ------------------------------------------------------------------------
@@ -499,9 +600,18 @@ class _Tick:
 
     def decide_and_act(self, seen: _Seen) -> None:
         snap, _ = _snapshot(self.p, seen, self.s, self.st, self.now)
-        action = self.action = rules.decide(snap)
+        action = rules.decide(snap)
+        if (action.kind == "switch"
+                and self.now - self.st.notified.get("version-check-at", 0) >= STORAGE_CHECK_BEFORE_SWITCH):
+            # Claude Code may have been updated since the last check: check before swapping.
+            self.check_version(force=True)
+            if not self.s.auto:                 # the check failed: the switch is off with it
+                snap.auto = False
+                action = rules.decide(snap)
+        self.action = action
         self.can_spend_notices(action, snap)
         self.forget_resumed_pauses()
+        self.retell_pauses()
         if action.pause_active:
             self.pause_active(action.pause_active)
         retrying = None
@@ -528,14 +638,23 @@ class _Tick:
             if account is None or account.paused != "paid-usage":
                 del self.st.notified[key]
 
+    def retell_pauses(self) -> None:
+        """A paid-usage pause whose notice could not be sent yet (the account may no longer be in use)."""
+        for account in self.s.accounts:
+            if account.paused == "paid-usage":
+                self.tell_paused(account.name)
+
+    def tell_paused(self, name: str) -> None:
+        self.notify_once("paid-usage:" + name,
+                         "%s can spend paid credits: taken out of automatic use (acct resume %s)" % (name, name))
+
     def pause_active(self, reason: str) -> None:
         name = self.st.active
         account = store.account(self.s, name)
         if account.paused != reason:
             account.paused = reason
             self.say("paused %s (%s)" % (name, reason))
-        self.notify_once("paid-usage:" + name,
-                         "%s can spend paid credits: taken out of automatic use (acct resume %s)" % (name, name))
+        self.tell_paused(name)
         self.save()   # on disk before any swap is tried, so a failed swap cannot lose it
 
     def switch(self, action: rules.Action, snap: Snapshot, seen: _Seen) -> Optional[str]:
@@ -545,7 +664,8 @@ class _Tick:
         try:
             # Paid usage is as urgent as a wall: every request may spend money.
             result = swap.switch_to(self.p, self.kc, self.s, self.st, target, action.reason, self.now,
-                                    at_wall=(action.reason in ("wall", "paid-usage")), sleep=self.sleep)
+                                    at_wall=(action.reason in ("wall", "paid-usage")), sleep=self.sleep,
+                                    clock=self.clock)
         except swap.SwapError as error:
             if error.retry:
                 self.retry_later(target, str(error))
@@ -567,7 +687,8 @@ class _Tick:
         if had_all_out and target_view is not None and not rules._is_out(target_view, self.now):
             self.notify("%s is back" % target)
         if action.continue_panes:
-            self.queue(seen.waiting, lambda x: self.now + CONTINUE_DELAY, seen)
+            # Counted from the end of the swap (`typing_from`), not from the start of the tick.
+            self.queue(seen.waiting, lambda x: self.typing_from(), seen)
         return None
 
     def retry_later(self, target: str, message: str) -> None:
@@ -672,6 +793,12 @@ class _Tick:
             if not _is_entry(entry):
                 self.say("dropped a damaged continue entry")
                 continue
+            if not self.s.auto:
+                # Ruling R24: with automatic switching off nothing is typed. Its key goes too, so the
+                # stall is queued again once automatic switching is back on.
+                self.st.notified.pop("cont:%s:%d" % (entry["session_id"], entry["at"]), None)
+                self.say("continue for session %s dropped: automatic switching is off" % entry["session_id"])
+                continue
             if entry["due"] > self.now:
                 kept.append(entry)
                 continue
@@ -693,7 +820,7 @@ class _Tick:
             return "the account in use is not known"
         if rules._is_out(self.view(active, seen), self.now):
             return "%s is out" % active
-        if readings.can_spend(self.p) is True:
+        if _can_spend(self.p, self.st, self.now) is True:
             return "%s can spend paid credits" % active
         return None
 
@@ -731,6 +858,8 @@ class _Tick:
             return True
         surface = session.surface           # where the session is now
         result = panes.continue_pane(self.cmux, surface, sleep=self.sleep) if surface else "gone"
+        if result != "gone":
+            self.cmux_reached(True)         # cmux answered: whatever notices failed, it is reachable
         if result == "typed":
             entry["tries"] += 1
             entry["due"] = self.now + TYPED_RECHECK
@@ -772,6 +901,9 @@ class _Tick:
             self.say("status bar accounts file updated")
         readings.prune_sessions(self.p, self.now)
         for key in [k for k, at in self.st.notified.items() if k.startswith("cont:") and self.now - at > CONT_KEY_TTL]:
+            del self.st.notified[key]
+        for key in [k for k, at in self.st.notified.items()
+                    if k.startswith("unsent:") and self.now - at >= UNSENT_LOG_EVERY]:
             del self.st.notified[key]
         self.save()
 
@@ -846,10 +978,12 @@ def _loop(p: Paths, kc, cmux, interval: float, sleep, clock, max_ticks: Optional
         while True:
             now = int(clock())
             try:
-                lines = tick(p, kc, cmux, now, claude_version, sleep=sleep)
+                lines = tick(p, kc, cmux, now, claude_version, sleep=sleep, clock=clock)
             except Exception as error:
                 # Type and message only: never a traceback or a chained exception.
-                lines = ["tick failed: %s: %s" % (type(error).__name__, error)]
+                lines = ["tick failed: %s: %s" % (type(error).__name__, error)] + _failing(cmux, now)
+            else:
+                _ticked()
             _write_log(p, now, lines)
             ticks += 1
             if stop or (max_ticks is not None and ticks >= max_ticks):

@@ -14,6 +14,7 @@ from typing import Dict, Optional, Tuple
 STDIN_LIMIT = 4032      # longest command line Claude Code sends through `security -i`
 _NOT_FOUND = 44         # `security` exit code: the item does not exist
 _TIMEOUT = 20
+SECURITY = "/usr/bin/security"   # by absolute path: never whatever `security` the PATH finds first
 
 
 class KeychainError(Exception):
@@ -44,7 +45,11 @@ def command_line(service: str, account: str, obj: dict) -> str:
 
 
 def _run(argv: list, service: str, stdin: Optional[str] = None) -> "subprocess.CompletedProcess":
+    """Run `security` (argv[0] is SECURITY, by absolute path). Without `stdin` the command reads
+    nothing: its standard input is /dev/null, never the caller's terminal."""
     try:
+        if stdin is None:
+            return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=_TIMEOUT)
         return subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=_TIMEOUT)
     except (OSError, subprocess.SubprocessError):
         # TimeoutExpired carries the command line, i.e. the item as hex.
@@ -80,7 +85,7 @@ class SecurityKeychain:
         """The item as a dict, or None when it does not exist. Any other
         failure (locked keychain, access denied) is an error, not absence."""
         _check_name(service, account)
-        p = _run(["security", "find-generic-password", "-a", account, "-s", service, "-w"], service)
+        p = _run([SECURITY, "find-generic-password", "-a", account, "-s", service, "-w"], service)
         if p.returncode == _NOT_FOUND:
             return None
         if p.returncode != 0:
@@ -94,9 +99,9 @@ class SecurityKeychain:
         hexdata = _encode(obj)
         line = _line(service, account, hexdata)
         if len(line) <= STDIN_LIMIT:
-            p = _run(["security", "-i"], service, stdin=line)
+            p = _run([SECURITY, "-i"], service, stdin=line)
         else:
-            p = _run(["security", "add-generic-password", "-U", "-a", account, "-s", service, "-X", hexdata], service)
+            p = _run([SECURITY, "add-generic-password", "-U", "-a", account, "-s", service, "-X", hexdata], service)
         if p.returncode != 0:
             raise KeychainError("writing keychain service %r failed (security exit %d)" % (service, p.returncode))
         if self.read(service, account) != obj:
@@ -105,7 +110,7 @@ class SecurityKeychain:
     def delete(self, service: str, account: str) -> None:
         """Removes the item; no error when it is already absent."""
         _check_name(service, account)
-        p = _run(["security", "delete-generic-password", "-a", account, "-s", service], service)
+        p = _run([SECURITY, "delete-generic-password", "-a", account, "-s", service], service)
         if p.returncode not in (0, _NOT_FOUND):
             raise KeychainError("deleting keychain service %r failed (security exit %d)" % (service, p.returncode))
 

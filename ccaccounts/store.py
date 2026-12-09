@@ -31,6 +31,7 @@ LOCK_FILE = "lock"
 NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,11}")
 LOGIN_MARK_DAYS = 10     # show "🔑 Nd" when the login ends in under this many days
 SWITCH_NOTE_SECONDS = 24 * 3600   # show "⇄ HH:MM" for a switch younger than this
+CMUX_UNREACHABLE_AFTER = 3        # show "cmux unreachable" after this many failed notifications in a row
 
 
 class StoreBusy(Exception):
@@ -74,6 +75,7 @@ class State:
     last_switch: Optional[dict] = None
     pending_cost: Optional[dict] = None
     continue_queue: List[dict] = field(default_factory=list)
+    failed_sends: int = 0                                         # notifications that failed in a row
     extra: Dict[str, Any] = field(default_factory=dict, repr=False)   # unknown keys, kept on save
 
 
@@ -312,6 +314,9 @@ def _marks(s: Settings, st: State, a: Account, login_ends: Dict[str, int], now: 
 
 def _note(s: Settings, st: State, now: int) -> str:
     parts = []
+    failed = st.failed_sends
+    if isinstance(failed, int) and not isinstance(failed, bool) and failed >= CMUX_UNREACHABLE_AFTER:
+        parts.append("cmux unreachable")
     if not s.auto:
         parts.append("auto off")
     at = (st.last_switch or {}).get("at")

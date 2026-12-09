@@ -190,6 +190,8 @@ class WatcherTestCase(unittest.TestCase):
         self.addCleanup(patcher.stop)
         watcher._damaged_notified_at = None
         self.addCleanup(setattr, watcher, "_damaged_notified_at", None)
+        watcher._failing_notified_at = None
+        self.addCleanup(setattr, watcher, "_failing_notified_at", None)
         self.p = Paths.from_env()
         self.p.claude_dir.mkdir(parents=True)
         self.p.claude_json.parent.mkdir(parents=True)
@@ -295,8 +297,9 @@ class WatcherTestCase(unittest.TestCase):
     def sleep(self, seconds):
         self.sleeps.append(seconds)
 
-    def tick(self, now=NOW, cmux=None):
-        return watcher.tick(self.p, self.kc, cmux or self.cmux, now, self.claude_version, sleep=self.sleep)
+    def tick(self, now=NOW, cmux=None, **kwargs):
+        return watcher.tick(self.p, self.kc, cmux or self.cmux, now, self.claude_version,
+                            sleep=kwargs.pop("sleep", self.sleep), **kwargs)
 
     def assertNoTokens(self, text):
         self.assertNotIn(SECRET, text, "a token value reached the output")
@@ -602,16 +605,26 @@ class SwitchTests(WatcherTestCase):
         self.add_stalled("s1")
         self.cmux.add_pane(SURF_A)
         self.tick(NOW)                                               # wall switch to pers
-        self.edit_settings(lambda s: setattr(s, "auto", False))
+        self.edit_settings(lambda s: setattr(s, "lock", "pers"))    # stays on pers, types as usual
         self.write_claude_json({"oauthAccount": PERS_ID, "cachedExtraUsageDisabledReason": None})
-        lines = self.tick(NOW + 35)
+        lines = self.tick(NOW + 125)                                 # believed 120 s after the switch
         (entry,) = self.state().continue_queue
-        self.assertEqual((entry["tries"], entry["due"]), (0, NOW + 50))
+        self.assertEqual((entry["tries"], entry["due"]), (0, NOW + 140))
         self.assertEqual(self.cmux.pane_calls(), [])
         self.assertIn("continue for session s1 held: pers can spend paid credits", lines)
         self.write_claude_json({"oauthAccount": PERS_ID, "cachedExtraUsageDisabledReason": "out_of_credits"})
-        self.tick(NOW + 50)
+        self.tick(NOW + 140)
         self.assertEqual(self.cmux.entered(), [SURF_A])
+
+    def test_continue_is_not_held_by_a_can_spend_reading_right_after_the_switch(self):
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)                                               # wall switch to pers
+        self.write_claude_json({"oauthAccount": PERS_ID, "cachedExtraUsageDisabledReason": None})
+        lines = self.tick(NOW + 35)                                  # a late answer of kz wrote the flag back
+        self.assertEqual(self.cmux.entered(), [SURF_A])
+        self.assertFalse([l for l in lines if "held" in l])
+        self.assertEqual((self.paused("pers"), self.cmux.notes()), ("", []))
 
     def test_menu_that_stays_open_drops_and_notifies(self):
         self.add_stalled("s1")
@@ -1113,6 +1126,226 @@ class AdoptionTests(WatcherTestCase):
         self.assertEqual(self.cmux.notes(), [])
 
 
+class AutoOffTests(WatcherTestCase):
+    """Ruling R24: with automatic switching off the watcher types nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.edit_settings(lambda s: setattr(s, "auto", False))
+
+    def run_ticks(self, start, seconds):
+        lines = []
+        for at in range(start, start + seconds, 5):
+            lines += self.tick(at)
+        return lines
+
+    def test_a_pane_stopped_at_another_accounts_limit_gets_nothing(self):
+        self.add_session("s1", [stall_line(NOW - 500, RESET + 3000)])    # pers's reset: a straggler
+        self.cmux.add_pane(SURF_A)
+        self.run_ticks(NOW, 120)
+        self.assertEqual(self.cmux.pane_calls(), [])
+        self.assertEqual(self.state().continue_queue, [])
+
+    def test_a_pane_of_the_account_in_use_after_its_reset_gets_nothing(self):
+        self.write_acct("kz@example.com", 100, NOW - 120, 20, WEEK)
+        self.add_session("s1", [stall_line(NOW - 4000, NOW - 120)])
+        self.cmux.add_pane(SURF_A)
+        self.run_ticks(NOW, 120)
+        self.assertEqual(self.cmux.pane_calls(), [])
+        self.assertEqual(self.state().continue_queue, [])
+
+    def test_a_queued_entry_is_dropped_untyped_and_queued_again_when_auto_is_back_on(self):
+        self.edit_settings(lambda s: setattr(s, "auto", True))
+        self.add_session("s1", [stall_line(NOW - 10, RESET + 3000)])     # due 35 s after its stop
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)
+        self.assertEqual([e["due"] for e in self.state().continue_queue], [NOW + 25])
+        self.edit_settings(lambda s: setattr(s, "auto", False))      # acct auto off
+        lines = self.tick(NOW + 5)
+        self.assertIn("continue for session s1 dropped: automatic switching is off", lines)
+        self.run_ticks(NOW + 10, 60)
+        self.assertEqual((self.cmux.pane_calls(), self.state().continue_queue), ([], []))
+        self.edit_settings(lambda s: setattr(s, "auto", True))       # acct auto on
+        self.tick(NOW + 100)                                         # still stalled: queued and due at once
+        self.assertEqual([e["session_id"] for e in self.state().continue_queue], ["s1"])
+        self.assertEqual(self.cmux.entered(), [SURF_A])
+
+    def test_everything_else_keeps_running(self):
+        self.kc.items[LIVE] = {"claudeAiOauth": login(KZ, "kz-renewed")}
+        lines = self.tick(NOW)
+        self.assertIn("parked the renewed login of kz", lines)
+        self.assertIn("status bar accounts file updated", lines)
+        self.add_session("s2", [stall_line(NOW - 10, RESET + 3000)], surface="")
+        self.tick(NOW + 5)
+        self.assertEqual(self.cmux.notes(), ["A session outside cmux is waiting: type continue"])
+        self.assertEqual(self.cmux.pane_calls(), [])
+
+
+class SpendSettleTests(WatcherTestCase):
+    """Ruling R25: for 120 s after a switch "can spend paid credits" is unknown."""
+
+    def can_spend(self):
+        self.write_claude_json({"oauthAccount": KZ_ID, "cachedExtraUsageDisabledReason": None})
+
+    def switched(self, at):
+        self.edit_state(lambda st: setattr(st, "last_switch", {"at": at, "from": "pers", "to": "kz",
+                                                               "reason": "manual"}))
+
+    def test_a_reading_30s_after_a_switch_pauses_nothing_and_tells_nothing(self):
+        self.switched(NOW - 30)
+        self.can_spend()
+        self.tick(NOW)
+        self.assertEqual((self.paused("kz"), self.live_uuid(), self.cmux.notes()), ("", KZ, []))
+
+    def test_the_same_reading_121s_after_the_switch_pauses_the_account_in_use(self):
+        self.switched(NOW - 121)
+        self.can_spend()
+        self.tick(NOW)
+        self.assertEqual((self.paused("kz"), self.live_uuid()), ("paid-usage", PERS))
+
+    def test_with_no_switch_on_record_it_is_believed_at_once(self):
+        self.can_spend()
+        self.tick(NOW)
+        self.assertEqual(self.paused("kz"), "paid-usage")
+
+    def test_the_notice_of_a_locked_account_waits_too(self):
+        self.edit_settings(lambda s: setattr(s, "lock", "kz"))
+        self.switched(NOW - 30)
+        self.can_spend()
+        self.tick(NOW)
+        self.assertEqual(self.cmux.notes(), [])
+        self.tick(NOW + 95)
+        self.assertEqual(self.cmux.notes(), ["Locked account kz can spend paid credits"])
+
+
+class NotifyFailureTests(WatcherTestCase):
+    """M9.1: a once-only key is set only after the notification went out."""
+
+    def setUp(self):
+        super().setUp()
+        self.ends = NOW + 2 * DAY - 10
+        self.park("pers", login(PERS, "pers", ends=self.ends), PERS_ID)
+        self.notice = "Login of pers ends in 2 days (%s): acct login pers" % time.strftime(
+            "%Y-%m-%d %H:%M", time.localtime(self.ends))
+        self.broken = FakeCmux(broken=True)
+
+    def test_a_failed_send_is_tried_again_and_sent_once(self):
+        lines = self.tick(NOW, cmux=self.broken)
+        self.assertIn("notify failed: " + self.notice, lines)
+        self.assertNotIn("login2:pers:%d" % self.ends, self.state().notified)
+        self.assertNotIn("notify failed: " + self.notice, self.tick(NOW + 5, cmux=self.broken))   # said once
+        self.assertEqual(len(self.broken.notes()), 2)                                        # but tried again
+        self.assertIn("notify failed: " + self.notice, self.tick(NOW + 300, cmux=self.broken))
+        self.tick(NOW + 305)
+        self.tick(NOW + 310)
+        self.assertEqual(self.cmux.notes(), [self.notice])
+        notified = self.state().notified
+        self.assertIn("login2:pers:%d" % self.ends, notified)
+        self.assertIn("login7:pers:%d" % self.ends, notified)
+
+    def test_three_failed_sends_in_a_row_show_cmux_unreachable_until_one_goes_out(self):
+        for at in (NOW, NOW + 5):
+            self.tick(at, cmux=self.broken)
+        self.assertNotIn("cmux unreachable", self.p.bar_conf.read_text())
+        self.tick(NOW + 10, cmux=self.broken)
+        self.assertIn("@|cmux unreachable\n", self.p.bar_conf.read_text())
+        self.tick(NOW + 15)
+        self.assertNotIn("cmux unreachable", self.p.bar_conf.read_text())
+        self.assertEqual(self.state().failed_sends, 0)
+
+    def test_a_pane_that_answers_clears_cmux_unreachable(self):
+        self.edit_state(lambda st: setattr(st, "failed_sends", 5))
+        self.tick(NOW)                                               # the login notice goes out
+        self.edit_state(lambda st: setattr(st, "failed_sends", 5))
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW + 5)                                           # wall switch to pers
+        self.edit_state(lambda st: setattr(st, "failed_sends", 5))
+        self.tick(NOW + 40)
+        self.assertEqual(self.cmux.entered(), [SURF_A])
+        self.assertEqual(self.state().failed_sends, 0)
+
+    def test_the_outside_cmux_notice_is_tried_again(self):
+        self.park("pers", login(PERS, "pers"), PERS_ID)               # no login notice in the way
+        self.add_stalled("s1", surface="")
+        self.tick(NOW, cmux=self.broken)
+        self.assertNotIn("cont:s1:%d" % STALL_AT, self.state().notified)
+        self.tick(NOW + 5)
+        self.tick(NOW + 10)
+        self.assertEqual(self.cmux.notes(), ["A session outside cmux is waiting: type continue"])
+
+    def test_a_paid_usage_notice_is_tried_again_after_the_switch(self):
+        self.park("pers", login(PERS, "pers"), PERS_ID)
+        self.write_claude_json({"oauthAccount": KZ_ID, "cachedExtraUsageDisabledReason": None})
+        self.tick(NOW, cmux=self.broken)
+        self.assertEqual((self.paused("kz"), self.live_uuid()), ("paid-usage", PERS))
+        self.tick(NOW + 5)
+        self.tick(NOW + 10)
+        self.assertEqual(self.cmux.notes(), ["kz can spend paid credits: taken out of automatic use (acct resume kz)"])
+
+
+class SwitchTimeTests(WatcherTestCase):
+    def test_the_wait_before_continue_counts_from_the_end_of_the_swap(self):
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        clock = [NOW]
+
+        def slow_sleep(seconds):                                     # every wait inside the swap takes 20 s
+            self.sleeps.append(seconds)
+            clock[0] += 20
+        self.tick(NOW, sleep=slow_sleep, clock=lambda: clock[0])
+        st = self.state()
+        self.assertEqual(st.last_switch["at"], NOW + 20)
+        self.assertEqual(st.last_auto_switch_at, NOW + 20)
+        self.assertEqual([e["due"] for e in st.continue_queue], [NOW + 55])
+        self.tick(NOW + 35)
+        self.assertEqual(self.cmux.pane_calls(), [])
+        self.tick(NOW + 55)
+        self.assertEqual(self.cmux.entered(), [SURF_A])
+
+
+class IdentityRecheckTests(WatcherTestCase):
+    def test_an_identity_written_back_after_a_switch_is_put_right(self):
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)
+        self.tick(NOW)                                               # early move to pers
+        self.assertEqual(self.claude_json()["oauthAccount"], PERS_ID)
+        self.write_claude_json({"oauthAccount": KZ_ID, "numStartups": 9})   # a session writes its own back
+        lines = self.tick(NOW + 5)
+        self.assertIn("identity put back for pers", lines)
+        self.assertEqual(self.claude_json(), {"oauthAccount": PERS_ID, "numStartups": 9})
+        self.assertNotIn("identity put back for pers", self.tick(NOW + 10))
+
+    def test_after_120s_the_identity_is_left_alone(self):
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)
+        self.tick(NOW)
+        self.write_claude_json({"oauthAccount": KZ_ID})
+        self.assertNotIn("identity put back for pers", self.tick(NOW + 120))
+        self.assertEqual(self.claude_json()["oauthAccount"], KZ_ID)
+
+
+class FailingTickTests(WatcherTestCase):
+    def setUp(self):
+        super().setUp()
+        self.fake_time = NOW
+
+    def advance(self, seconds):
+        self.fake_time += seconds
+
+    def run_ticks(self, results, interval=600.0):
+        with mock.patch.object(watcher, "tick", side_effect=results):
+            watcher.run(self.p, interval, sleep=self.advance, clock=lambda: self.fake_time, max_ticks=len(results),
+                        keychain=self.kc, cmux=self.cmux, claude_version=self.claude_version, out=io.StringIO())
+
+    def test_a_tick_that_keeps_raising_is_told_once_per_hour(self):
+        failing = "The account watcher is failing: see watcher.log"
+        self.run_ticks([RuntimeError("boom")] * 7)                   # NOW .. NOW + 3600, every 10 minutes
+        self.assertEqual(self.cmux.notes(), [failing, failing])
+        self.run_ticks([["fine"], RuntimeError("boom")])             # a good tick, then a failing one
+        self.assertEqual(self.cmux.notes(), [failing] * 3)
+        log = (self.p.home / watcher.LOG_FILE).read_text(encoding="utf-8")
+        self.assertIn("notified: " + failing, log)
+
+
 class RenewalTests(WatcherTestCase):
     """When Claude Code renews a login, both tokens change and every older copy is dead."""
 
@@ -1273,7 +1506,8 @@ class VersionTests(WatcherTestCase):
         for failure in ("", None, OSError("no such file")):
             with self.subTest(failure=failure):
                 self.version, self.version_calls = failure, 0
-                self.edit_state(lambda st: st.notified.pop("version-check-at", None))
+                self.edit_state(lambda st: (st.notified.pop("version-check-at", None),
+                                            st.notified.pop("version-unreadable", None)))
                 before = (self.settings(), self.state().verified_version)
                 self.tick(NOW)
                 self.tick(NOW + 1799)
@@ -1281,7 +1515,58 @@ class VersionTests(WatcherTestCase):
                 self.assertEqual((self.settings(), self.state().verified_version), before)
                 self.tick(NOW + 1800)
                 self.assertEqual(self.version_calls, 2)
-                self.assertEqual(self.cmux.notes(), [])
+
+    def test_version_that_cannot_be_read_is_told_once_until_it_reads_again(self):
+        unreadable = 'Claude Code\'s version could not be read: run "acct install"'
+        self.version = ""
+        for at in (NOW, NOW + 1800, NOW + 3600):
+            self.tick(at)
+        self.assertEqual(self.cmux.notes(), [unreadable])
+        self.version = VERSION
+        self.tick(NOW + 5400)
+        self.assertNotIn("version-unreadable", self.state().notified)
+        self.version = ""
+        self.tick(NOW + 7200)
+        self.assertEqual(self.cmux.notes(), [unreadable, unreadable])
+
+    def test_a_version_notice_that_did_not_go_out_leaves_the_version_unverified(self):
+        self.version = "2.1.400"
+        self.tick(NOW, cmux=FakeCmux(broken=True))
+        self.assertEqual(self.state().verified_version, VERSION)
+        self.tick(NOW + 1800)
+        self.assertEqual(self.state().verified_version, "2.1.400")
+        self.assertEqual(self.cmux.notes(), ["Claude Code 2.1.400: login storage unchanged"])
+
+    def test_storage_is_checked_before_an_automatic_switch(self):
+        self.edit_state(lambda st: st.notified.update({"version-check-at": NOW - 100}))
+        self.version = "2.1.400"                                     # updated since the last check
+        self.write_claude_json({"numStartups": 3})                   # and it stores its login differently
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)       # an early move is due
+        lines = self.tick(NOW)
+        self.assertEqual(self.version_calls, 1)
+        self.assertEqual(self.live_uuid(), KZ)                       # the switch was called off
+        self.assertFalse(self.settings().auto)
+        self.assertEqual(self.switches(), [])
+        self.assertIn("automatic switching off: Claude Code 2.1.400 stores its login differently "
+                      "(.claude.json has no oauthAccount.accountUuid)", lines)
+
+    def test_a_recent_version_check_is_not_repeated_before_a_switch(self):
+        self.edit_state(lambda st: st.notified.update({"version-check-at": NOW - 59}))
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)
+        self.tick(NOW)
+        self.assertEqual((self.version_calls, self.live_uuid()), (0, PERS))
+
+    def test_an_old_check_runs_again_before_a_switch_and_the_switch_goes_ahead(self):
+        self.edit_state(lambda st: st.notified.update({"version-check-at": NOW - 60}))
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)
+        self.tick(NOW)
+        self.assertEqual((self.version_calls, self.live_uuid()), (1, PERS))
+        self.assertEqual(self.state().notified["version-check-at"], NOW)
+
+    def test_no_check_without_a_switch(self):
+        self.edit_state(lambda st: st.notified.update({"version-check-at": NOW - 100}))
+        self.tick(NOW)
+        self.assertEqual(self.version_calls, 0)
 
 
 # ------------------------------------------------------------------------------- the rest of a tick

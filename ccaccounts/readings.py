@@ -4,7 +4,8 @@ what a file contains: a file that is missing, unreadable or malformed reads as "
 
 Files read (all under `Paths.bar_dir` unless noted):
     acct/<email>        one line `p5 t5 p7 t7`: 5-hour % and its reset time, week % and its reset time;
-                        a field that is not all digits means unknown
+                        a field that is not all digits means unknown. The name is the e-mail address
+                        as the status bar cleans it (`limits_file_name`)
     sess/<session_id>   line 1 `surface<TAB>cache_expires_at<TAB>seen_at<TAB>transcript_path`,
                         line 2 `r5_pct r5_reset r7_pct r7_reset`
     sess/<id>.stale     line 2 of the session file as it was when the login was swapped (see `mark_stale`)
@@ -107,8 +108,18 @@ def _timestamp_epoch(value: Any) -> int:
 
 # --- limits ------------------------------------------------------------------------------
 
+_NOT_FILE_NAME_CHARS = re.compile(r"[^A-Za-z0-9._@-]")
+
+
+def limits_file_name(email: str) -> str:
+    """The name of an account's file under `acct/`, made from its e-mail address exactly as the
+    status bar's `clean()` makes it: every character other than A-Z a-z 0-9 . _ @ - becomes `_`."""
+    return _NOT_FILE_NAME_CHARS.sub("_", email)
+
+
 def read_limits(p: Paths, email: str, now: int) -> Limits:
-    text = _read_text(p.bar_dir / "acct" / email)
+    name = limits_file_name(email)
+    text = _read_text(p.bar_dir / "acct" / name) if name and not name.startswith(".") else None
     first_line = text.split("\n", 1)[0] if text is not None else ""
     fields = first_line.split() + [""] * 4
     p5, t5 = _window(fields[0], fields[1], now)
@@ -117,13 +128,15 @@ def read_limits(p: Paths, email: str, now: int) -> Limits:
 
 
 def forget_limits(p: Paths, email: str) -> None:
-    """Forget the last-seen numbers of one account: remove `acct/<email>`, the file `read_limits`
-    reads. A missing file or directory is fine and nothing here raises. A name that is not a plain
-    account file (empty, holding "/", or starting with "." like a temp file) is left alone."""
-    if not email or "/" in email or email.startswith("."):
+    """Forget the last-seen numbers of one account: remove its file under `acct/` (named by
+    `limits_file_name`), the file `read_limits` reads. A missing file or directory is fine and
+    nothing here raises. A name that is not a plain account file (empty, or starting with "." like
+    a temp file) is left alone."""
+    name = limits_file_name(email)
+    if not name or name.startswith("."):
         return
     try:
-        (p.bar_dir / "acct" / email).unlink()
+        (p.bar_dir / "acct" / name).unlink()
     except (OSError, ValueError):
         pass
 

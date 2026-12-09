@@ -162,6 +162,27 @@ class DetectionTests(unittest.TestCase):
             self.assertIn(line, MENU)
 
 
+    def test_the_phrase_quoted_in_a_conversation_is_not_a_menu(self):
+        above = IDLE.split("\n")
+        quoted = [
+            "⏺ The menu said: Stop and wait for limit to reset",
+            "⏺ It showed\n  ❯ 1. Stop and wait for limit to reset\n  and I picked it",         # no footer
+            "⏺ Footer only:\n  Enter to confirm · Esc to cancel",                                  # no selector
+        ]
+        for text in quoted:
+            screen = "\n".join(above[:2] + text.split("\n") + above[2:])
+            with self.subTest(text):
+                self.assertFalse(menu_open(screen))
+        # the whole menu, quoted further up than the last 15 lines
+        far = MENU + "\n".join("⏺ line %d" % n for n in range(15)) + "\n" + IDLE
+        self.assertFalse(menu_open(far))
+
+    def test_the_menu_is_its_selector_and_footer_near_the_bottom(self):
+        self.assertTrue(menu_open(MENU))
+        self.assertTrue(menu_open(MENU + "\n\n\n\n"))                   # blank lines at the end do not count
+        self.assertTrue(menu_open(MENU.replace("  ❯ 1.", "❯ 1.")))       # any leading spaces, or none
+        self.assertFalse(menu_open(MENU.replace("❯ 1.", "  1.")))        # the selector is on another option
+
     def test_real_menu_screen_is_a_menu_and_never_an_empty_input(self):
         # Captured from a real limit menu: the selector `❯` is indented, and the menu
         # takes the place of the input box (no input line, no rules below it).
@@ -385,6 +406,33 @@ class ContinuePaneTests(unittest.TestCase):
         cmux, run = _cmux(screens=[WORKING])
         self.assertEqual(self._continue(cmux), "working")
         self.assertEqual(run.steps(), ["read"])
+
+    def test_an_idle_pane_quoting_the_phrase_is_typed_into_without_esc(self):
+        quoting = IDLE.replace("\n❯ \n", "\n⏺ The menu said: Stop and wait for limit to reset\n❯ \n", 1)
+        self.assertNotEqual(quoting, IDLE)
+        cmux, run = _cmux(screens=[quoting, _with_input(quoting, "continue")])
+        self.assertEqual(self._continue(cmux), "typed")
+        self.assertEqual(run.steps(), ["read", "text:continue", "read", "key:enter"])
+
+    def test_a_working_pane_that_shows_the_menu_gets_no_key_at_all(self):
+        for screen in (WORKING + MENU, MENU + WORKING.split("\n", 1)[1]):
+            cmux, run = _cmux(screens=[screen])
+            self.assertEqual(self._continue(cmux), "working")
+            self.assertEqual(run.steps(), ["read"])
+        self.assertEqual(self.sleeps, [])
+
+    def test_working_after_escape_is_working(self):
+        cmux, run = _cmux(screens=[MENU, WORKING])
+        self.assertEqual(self._continue(cmux), "working")
+        self.assertEqual(run.steps(), ["read", "key:escape", "read"])
+
+    def test_working_after_typing_gets_no_enter(self):
+        working_typed = _with_input(WORKING, "continue")
+        self.assertEqual(input_text(working_typed), "continue")
+        cmux, run = _cmux(screens=[IDLE, working_typed])
+        self.assertEqual(self._continue(cmux), "working")
+        self.assertEqual(run.steps(), ["read", "text:continue", "read"])
+        self.assertNotIn("key:enter", run.steps())
 
     def test_blank_prompt_line_with_a_draft_below_is_skipped_and_nothing_is_sent(self):
         draft = IDLE.replace("\n❯ \n──", "\n❯ \n  my draft on line two\n──")

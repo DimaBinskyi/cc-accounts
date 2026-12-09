@@ -149,7 +149,7 @@ if [ -n "$sess_ok" ]; then
   s_path=${tpath:-}; s_path=${s_path//[$'\t\r\n']/}
   s_cache=0; isnum "${cache_exp:-}" && s_cache=$cache_exp
   [ -d "$sess_dir" ] || mkdir -p "$sess_dir" 2>/dev/null
-  printf '%s\t%s\t%s\t%s\n%s\n' "$s_surface" "$s_cache" "$now" "$s_path" "$sess_reading" > "$sess_dir/.tmp.$$" 2>/dev/null &&
+  printf '%s\t%s\t%s\t%s\n%s\n' "$s_surface" "$s_cache" "$now" "$s_path" "$sess_reading" 2>/dev/null > "$sess_dir/.tmp.$$" &&
     mv -f "$sess_dir/.tmp.$$" "$sess_dir/$sid" 2>/dev/null
 fi
 
@@ -270,7 +270,7 @@ if [ -n "$owner" ]; then
     elif [ -n "$fresh" ] || [ "$r7_pct" -gt "$o7p" ]; then n7p=$r7_pct; fi
   fi
   if [ "$n5p $n5t $n7p $n7t" != "$o5p $o5t $o7p $o7t" ]; then
-    printf '%s %s %s %s\n' "$n5p" "$n5t" "$n7p" "$n7t" > "$acct_dir/.tmp.$$" 2>/dev/null &&
+    printf '%s %s %s %s\n' "$n5p" "$n5t" "$n7p" "$n7t" 2>/dev/null > "$acct_dir/.tmp.$$" &&
       mv -f "$acct_dir/.tmp.$$" "$acct_dir/$owner" 2>/dev/null
   fi
 fi

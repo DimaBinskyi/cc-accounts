@@ -355,5 +355,12 @@ expect_lacks "a little too narrow: the note is dropped first" "$(nth "$out" 2)" 
 expect_has "a little too narrow: the reset times of the others are still shown" "$(nth "$out" 2)" "5h ~10% ↻"
 expect_has "a little too narrow: the marks are still shown" "$(nth "$out" 2)" " · 🔒 "
 
+printf '\n\033[1ma store that cannot be written\033[0m\n'
+rm -rf "$tmp/ro"; mkdir -p "$tmp/ro/sess" "$tmp/ro/acct"; chmod 555 "$tmp/ro/sess" "$tmp/ro/acct"
+err=$(printf '%s' "$full" | env COLUMNS=160 STATUSLINE_IDENTITY_FILE="$tmp/id.json" STATUSLINE_ACCOUNTS_CONF="$tmp/none" \
+  STATUSLINE_STATE_DIR="$tmp/ro" "${runner[@]}" "$script" 2>&1 > /dev/null)
+chmod 755 "$tmp/ro/sess" "$tmp/ro/acct"
+expect "the session and account writes print nothing when they cannot open their file" "$err" ""
+
 printf '\n'
 if [ "$fails" -eq 0 ]; then echo "all cases printed a bar and exited 0"; else echo "$fails case(s) FAILED"; exit 1; fi

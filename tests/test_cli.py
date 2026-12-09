@@ -685,6 +685,16 @@ class PauseResumeLockTests(CliTestCase):
         self.assertEqual(self.fails("auto", "maybe"), "usage: acct auto on|off")
         self.assertEqual(self.fails("auto"), "usage: acct auto on|off")
 
+    def test_auto_on_is_refused_while_the_storage_check_finds_a_problem(self):
+        self.ok("auto", "off")
+        self.write_claude_json({"numStartups": 7})
+        self.assertEqual(self.fails("auto", "on"),
+                         "automatic switching stays off: .claude.json has no oauthAccount.accountUuid")
+        self.assertFalse(self.settings().auto)
+        self.assertEqual(self.ok("auto", "off"), "automatic switching is off\n")   # off needs no check
+        self.write_claude_json({"numStartups": 7, "oauthAccount": KZ_ID})
+        self.assertEqual(self.ok("auto", "on"), "automatic switching is on\n")
+
 
 class OrderRenameLabelTests(CliTestCase):
     def test_order_and_rename_and_label_update_bar_conf(self):
@@ -944,7 +954,9 @@ class TableTests(CliTestCase):
             self.assertEqual(self.ok("tick"), "first thing\nsecond thing\n")
         args, kwargs = tick.call_args
         self.assertEqual(args, (self.p, self.kc, self.cmux, NOW))
-        self.assertEqual(kwargs, {"sleep": self.sleep})
+        self.assertEqual(sorted(kwargs), ["clock", "sleep"])
+        self.assertEqual(kwargs["sleep"], self.sleep)
+        self.assertEqual(kwargs["clock"](), NOW)               # a swap is recorded when it ends
 
     def test_tick_does_not_take_the_lock_itself(self):
         with store.locked(self.p), mock.patch.object(watcher, "tick", return_value=[]):

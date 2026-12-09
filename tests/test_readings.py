@@ -1,6 +1,9 @@
 import json
 import os
+import shutil
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -152,6 +155,45 @@ class ForgetLimitsTests(ReadingsTestCase):
         self.assertTrue(outside.exists())
         self.assertTrue((self.p.bar_dir / "acct" / ".tmp.123").exists())
         self.assertTrue((self.p.bar_dir / "acct" / "b@example.com").exists())
+
+
+class LimitsFileNameTests(ReadingsTestCase):
+    def test_the_name_is_the_address_as_the_status_bar_cleans_it(self):
+        cases = (("a@example.com", "a@example.com"), ("dima+work@example.com", "dima_work@example.com"),
+                 ("Jo.Doe-1_x@Example.COM", "Jo.Doe-1_x@Example.COM"), ("a b/c'd@x.y", "a_b_c_d@x.y"))
+        for email, name in cases:
+            with self.subTest(email):
+                self.assertEqual(readings.limits_file_name(email), name)
+
+    def test_read_and_forget_use_the_cleaned_name(self):
+        self.write_acct("dima_work@example.com", "45 %d 8 %d\n" % (NOW + 100, NOW + 200))
+        self.assertEqual(readings.read_limits(self.p, "dima+work@example.com", NOW),
+                         Limits(45, NOW + 100, 8, NOW + 200))
+        readings.forget_limits(self.p, "dima+work@example.com")
+        self.assertFalse((self.p.bar_dir / "acct" / "dima_work@example.com").exists())
+
+    def test_the_real_status_bar_writes_the_file_read_limits_reads(self):
+        jq = shutil.which("jq") or ("/usr/bin/jq" if os.access("/usr/bin/jq", os.X_OK) else None)
+        if jq is None:
+            self.skipTest("jq is not installed: the status bar script needs it")
+        script = Path(__file__).resolve().parent.parent / "statusline" / "statusline.sh"
+        email = "dima+work@example.com"
+        identity = self.tmp / "id.json"
+        identity.write_text(json.dumps({"oauthAccount": {"emailAddress": email}}, indent=2), encoding="utf-8")
+        self.p.bar_conf.parent.mkdir(parents=True, exist_ok=True)
+        self.p.bar_conf.write_text("%s|dima|Max\n" % email, encoding="utf-8")
+        now = int(time.time())
+        stdin = json.dumps({"session_id": "s-1", "rate_limits": {
+            "five_hour": {"used_percentage": 42, "resets_at": now + 9000},
+            "seven_day": {"used_percentage": 18, "resets_at": now + 300000}}})
+        env = {"HOME": str(self.tmp / "h"), "PATH": os.path.dirname(jq) + ":/usr/bin:/bin", "COLUMNS": "120",
+               "STATUSLINE_STATE_DIR": str(self.p.bar_dir), "STATUSLINE_ACCOUNTS_CONF": str(self.p.bar_conf),
+               "STATUSLINE_IDENTITY_FILE": str(identity), "LANG": "en_US.UTF-8"}
+        done = subprocess.run(["/bin/bash", str(script)], input=stdin, env=env, capture_output=True, text=True,
+                              timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(os.listdir(str(self.p.bar_dir / "acct")), ["dima_work@example.com"])
+        self.assertEqual(readings.read_limits(self.p, email, now), Limits(42, now + 9000, 18, now + 300000))
 
 
 class SessionsTests(ReadingsTestCase):

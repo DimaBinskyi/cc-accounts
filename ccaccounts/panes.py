@@ -24,7 +24,11 @@ _TIMEOUT = 20
 _KEYS = ("enter", "escape")
 _PROMPT = "❯"
 _RULE = "─"
-_MENU_MARK = "Stop and wait for limit to reset"
+# The limit menu, by its own lines only: the selector on its first option and its footer, both among
+# the last MENU_LINES lines of the screen. The phrase quoted in a conversation is not a menu.
+_MENU_SELECTOR = re.compile(r"\s*❯ 1\. Stop and wait for limit to reset\s*")
+_MENU_FOOTER = "Enter to confirm · Esc to cancel"
+MENU_LINES = 15
 _WORKING_MARK = "esc to interrupt"
 _WORD = "continue"
 # A pane is addressed by its UUID or by a cmux ref. cmux falls back to the pane the
@@ -135,7 +139,15 @@ def input_is_empty(screen: str) -> bool:
 
 
 def menu_open(screen: str) -> bool:
-    return _MENU_MARK in screen
+    """The limit menu is on screen: its selector line (`❯ 1. Stop and wait for limit to reset`, any
+    leading spaces) and its footer line are both among the last MENU_LINES lines (blank lines at the
+    very end do not count)."""
+    lines = screen.split("\n")
+    while lines and lines[-1].strip() == "":
+        lines.pop()
+    tail = lines[-MENU_LINES:]
+    return (any(_MENU_SELECTOR.fullmatch(line) for line in tail)
+            and any(line.strip() == _MENU_FOOTER for line in tail))
 
 
 def is_working(screen: str) -> bool:
@@ -153,7 +165,9 @@ def continue_pane(cmux: Cmux, surface: str, sleep=time.sleep) -> str:
                        word was typed, the input line holds anything but exactly
                        that word: the typed word stays in the input box (maybe
                        among other text) and no Enter is sent.
-      "working"        Claude is busy.
+      "working"        Claude is busy: seen before anything was sent (no key at
+                       all, not even Esc), after Esc, or after the word was
+                       typed (then the word stays in the input box, no Enter).
       "menu"           the limit menu would not close, or it appeared after the
                        word was typed. In the second case the word `continue` is
                        left in the input box and no Enter was sent.
@@ -163,6 +177,8 @@ def continue_pane(cmux: Cmux, surface: str, sleep=time.sleep) -> str:
     screen = cmux.screen(surface)
     if screen == "":
         return "gone"
+    if is_working(screen):
+        return "working"
 
     if menu_open(screen):
         cmux.send_key(surface, "escape")
@@ -172,9 +188,9 @@ def continue_pane(cmux: Cmux, surface: str, sleep=time.sleep) -> str:
             return "gone"
         if menu_open(screen):
             return "menu"
+        if is_working(screen):
+            return "working"
 
-    if is_working(screen):
-        return "working"
     if not input_is_empty(screen):
         return "skipped-input"
 
@@ -186,6 +202,8 @@ def continue_pane(cmux: Cmux, surface: str, sleep=time.sleep) -> str:
         return "gone"
     if menu_open(screen):
         return "menu"
+    if is_working(screen):
+        return "working"
     if input_text(screen) != _WORD:
         return "skipped-input"
     # Only now: no menu on screen, and the input line holds exactly the typed word.

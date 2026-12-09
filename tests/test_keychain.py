@@ -35,10 +35,12 @@ class FakeSecurity:
         self.stderr = ""
 
     def __call__(self, argv, **kwargs):
-        if argv == ["security", "-i"]:
+        if argv == ["/usr/bin/security", "-i"]:
+            assert "stdin" not in kwargs, kwargs
             args = shlex.split(kwargs["input"])
         else:
-            assert argv[0] == "security", argv
+            assert argv[0] == "/usr/bin/security", argv
+            assert kwargs.get("stdin") is subprocess.DEVNULL and "input" not in kwargs, kwargs
             args = argv[1:]
         return self._dispatch(argv, args)
 
@@ -79,7 +81,7 @@ class SecurityKeychainTests(unittest.TestCase):
     def test_small_item_goes_through_stdin(self):
         self.kc.write("svc", "acc", {"a": "b"})
         calls = self.run.call_args_list
-        self.assertEqual(calls[0].args[0], ["security", "-i"])
+        self.assertEqual(calls[0].args[0], ["/usr/bin/security", "-i"])
         self.assertEqual(calls[0].kwargs["input"], command_line("svc", "acc", {"a": "b"}))
         self.assertEqual(self.kc.read("svc", "acc"), {"a": "b"})
 
@@ -87,7 +89,7 @@ class SecurityKeychainTests(unittest.TestCase):
         obj = {"k": "x" * 3000}  # hex doubles it: line > 4032
         self.kc.write("svc", "acc", obj)
         argv = self.run.call_args_list[0].args[0]
-        self.assertEqual(argv[:2], ["security", "add-generic-password"])
+        self.assertEqual(argv[:2], ["/usr/bin/security", "add-generic-password"])
         self.assertIn("-X", argv)
         self.assertIn("-U", argv)
         self.assertEqual(_option(argv, "-a"), "acc")
@@ -110,10 +112,10 @@ class SecurityKeychainTests(unittest.TestCase):
         self.assertEqual(len(over_limit), 4033)
 
         self.kc.write("svc", account, obj)
-        self.assertEqual(self.run.call_args_list[0].args[0], ["security", "-i"])
+        self.assertEqual(self.run.call_args_list[0].args[0], ["/usr/bin/security", "-i"])
         self.run.reset_mock()
         self.kc.write("svc", account + "x", obj)
-        self.assertEqual(self.run.call_args_list[0].args[0][:2], ["security", "add-generic-password"])
+        self.assertEqual(self.run.call_args_list[0].args[0][:2], ["/usr/bin/security", "add-generic-password"])
 
     def test_read_back_mismatch_raises(self):
         self.fake.read_override = json.dumps({"other": "dict"})
@@ -136,8 +138,23 @@ class SecurityKeychainTests(unittest.TestCase):
         self.kc.read("svc", "acc")
         self.assertEqual(
             self.run.call_args_list[0].args[0],
-            ["security", "find-generic-password", "-a", "acc", "-s", "svc", "-w"],
+            ["/usr/bin/security", "find-generic-password", "-a", "acc", "-s", "svc", "-w"],
         )
+
+    def test_security_is_called_by_absolute_path_and_reads_no_terminal(self):
+        self.kc.write("svc", "acc", {"a": "b"})                  # stdin route, then the read-back
+        self.kc.write("svc", "acc", {"k": "x" * 3000})           # argument route
+        self.kc.read("svc", "acc")
+        self.kc.delete("svc", "acc")
+        calls = self.run.call_args_list
+        self.assertEqual({c.args[0][0] for c in calls}, {"/usr/bin/security"})
+        for call in calls:
+            if call.args[0] == ["/usr/bin/security", "-i"]:
+                self.assertNotIn("stdin", call.kwargs)
+                self.assertIsInstance(call.kwargs["input"], str)
+            else:
+                self.assertIs(call.kwargs["stdin"], subprocess.DEVNULL)
+                self.assertNotIn("input", call.kwargs)
 
     def test_read_returns_none_when_item_does_not_exist(self):
         self.assertIsNone(self.kc.read("svc", "missing"))
@@ -198,7 +215,7 @@ class SecurityKeychainTests(unittest.TestCase):
         self.fake.read_override = None
 
         # the process times out: TimeoutExpired carries the whole command line
-        timeout = subprocess.TimeoutExpired(["security", "-X", secret_hex], 20)
+        timeout = subprocess.TimeoutExpired(["/usr/bin/security", "-X", secret_hex], 20)
         with mock.patch.object(kcmod.subprocess, "run", side_effect=timeout):
             with self.assertRaises(KeychainError) as ctx:
                 self.kc.write("svc-name", "acc", obj)

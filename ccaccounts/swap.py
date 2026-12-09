@@ -489,9 +489,12 @@ def _record(p: Paths, st: State, source: str, target: Account, reason: str, now:
 
 
 def switch_to(p: Paths, kc, s: Settings, st: State, name: str, reason: str, now: int,
-              at_wall: bool = False, sleep=time.sleep) -> dict:
+              at_wall: bool = False, sleep=time.sleep, clock=None) -> dict:
     """Make `name` the signed-in account. Returns the switch-log entry, or {"noop": True, "at", "to"}
-    when it already is. Raises SwapError, and store.UnknownAccount for a name not in `s`."""
+    when it already is. Raises SwapError, and store.UnknownAccount for a name not in `s`.
+    The switch is recorded at the time `clock()` gives once the swap is done (never before `now`);
+    without a clock, at `now`. The wait before `continue`, pacing and the time "can spend paid
+    credits" is not believed are counted from it."""
     target = store.account(s, name)
     target_login, target_identity = _parked_for_switch(kc, target)                # step 1
     for _ in range(SWAP_ROUNDS):
@@ -520,7 +523,8 @@ def switch_to(p: Paths, kc, s: Settings, st: State, name: str, reason: str, now:
         if _renewing(p):                    # a renewal began after step 5: nothing written but the park
             raise SwapError(_RENEWING, retry=True)
         write_live(p, kc, target_login, target_identity, sleep, live=again, now=now)   # steps 9-11
-        return _record(p, st, source.name, target, reason, now)                    # step 12
+        done = now if clock is None else max(now, int(clock()))
+        return _record(p, st, source.name, target, reason, done)                   # step 12
     raise SwapError("the signed-in login kept changing; nothing was swapped, try again later", retry=True)
 
 
@@ -613,6 +617,28 @@ def login_ends(kc, s: Settings, items: Optional[Dict[str, Any]] = None) -> Dict[
         if ms is not None:
             ends[account.name] = ms // 1000
     return ends
+
+
+def put_identity_back(p: Paths, account: Account, live: Any, parked_item: Any, sleep=time.sleep) -> bool:
+    """After a switch: when `live` (the live item) holds a login of `account` but .claude.json names
+    another account (a running session wrote its own identity back after the swap checked), write the
+    identity parked with `account` (from `parked_item`) back with the swap's own writer. Returns
+    whether it wrote. An unreadable .claude.json, or no usable parked identity, is nothing to do.
+    Raises OSError or ValueError when the write fails."""
+    login = _login_of(live)
+    if login is None or login.get("accountUuid") != account.uuid:
+        return False
+    try:
+        current = _read_claude_json(p).get("oauthAccount")
+    except (OSError, ValueError):
+        return False
+    uuid = current.get("accountUuid") if isinstance(current, dict) else None
+    identity = parked_item.get("oauthAccount") if isinstance(parked_item, dict) else None
+    if not uuid or uuid == account.uuid or not _matches(identity, login):
+        return False
+    _wait_for_claude_json(p, sleep)
+    _set_identity(p, identity)
+    return True
 
 
 def park_renewed(p: Paths, kc, s: Settings, account: Account, live: Any, parked_item: Any) -> bool:

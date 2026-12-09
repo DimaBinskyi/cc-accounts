@@ -35,7 +35,7 @@ SWITCHES_SHOWN = 5           # `usage` lists this many switches
 SWITCH_LOG_READ = 60         # raw log entries read to find them and their cost entries
 WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 RELOGIN_NOTES = ("relogin", "login7", "login2")      # State.notified kinds: "<kind>:<name>:<login end>"
-NAMED_NOTES = RELOGIN_NOTES + ("locked-limit", "paid-usage", "can-spend", "retry-since", "retry-told")
+NAMED_NOTES = RELOGIN_NOTES + ("locked-limit", "paid-usage", "can-spend", "retry-since", "retry-told", "retry-said")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 ACCT_LAUNCHER = Path(__file__).resolve().parent.parent / "acct"      # what the split below a Claude pane runs
 
@@ -135,7 +135,7 @@ def _take_by_hand(ctx: Ctx, work: Work, account: Account) -> None:
     if adopted is not None and adopted.startswith("added:"):
         ctx.say("new account %s added last: it is the login signed in by hand" % adopted[len("added:"):])
     done = swap.switch_to(ctx.p, ctx.kc, work.s, work.st, account.name, "manual", work.now,
-                          at_wall=True, sleep=ctx.sleep)
+                          at_wall=True, sleep=ctx.sleep, clock=ctx.now)
     if done.get("noop"):
         work.st.hold_back = True                      # switch_to sets it when it switches; this is the same choice
     ctx.say(("already on %s" if done.get("noop") else "now on %s") % account.name)
@@ -350,6 +350,11 @@ def _auto(ctx: Ctx, args: List[str]) -> int:
     (word,) = _args(args, 1)
     if word not in ("on", "off"):
         raise UsageError()
+    if word == "on":
+        # The watcher would turn it off again at its next check: refuse with the reason instead.
+        problems = swap.storage_check(ctx.p, ctx.kc)
+        if problems:
+            raise CliError("automatic switching stays off: " + problems[0])
     with _changing(ctx) as work:
         work.s.auto = word == "on"
     ctx.say("automatic switching is %s" % word)
@@ -474,7 +479,7 @@ def _watch(ctx: Ctx, args: List[str]) -> int:
 
 def _tick(ctx: Ctx, args: List[str]) -> int:
     _args(args, 0)
-    for line in watcher.tick(ctx.p, ctx.kc, ctx.cmux, int(ctx.now()), sleep=ctx.sleep):
+    for line in watcher.tick(ctx.p, ctx.kc, ctx.cmux, int(ctx.now()), sleep=ctx.sleep, clock=ctx.now):
         ctx.say(line)
     return 0
 

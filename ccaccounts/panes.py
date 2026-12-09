@@ -3,7 +3,8 @@
 This module types into a person's terminal, so every guard is on the way in:
 
 - `send_key` only ever sends Enter or Esc; `send_text` refuses any control
-  character, so a text can never submit by itself.
+  character and any backslash (cmux turns a literal backslash-n into Enter), so
+  a text can never submit by itself.
 - Esc is the only key sent to Claude Code's limit menu. Enter is never sent while
   that menu is on screen (one of its options spends paid credits), and never onto
   an input line that holds anything but the word just typed.
@@ -49,9 +50,12 @@ class Cmux:
         return (done.stdout or "") if done is not None else ""
 
     def send_text(self, surface: str, text: str) -> bool:
-        """Types `text` without submitting it. Refuses control characters (newline,
-        carriage return, tab, Esc, ...), which a terminal would take as keys."""
-        if any(ord(c) < 32 or ord(c) == 127 for c in text):
+        """Types `text` without submitting it. Refuses (False, cmux not called):
+        control characters (newline, carriage return, tab, Esc, ...), which a
+        terminal takes as keys, and any backslash, because `cmux send` reads
+        escape sequences itself: the characters a, backslash, n, b submit "a" as
+        a line and leave "b" on the next one."""
+        if "\\" in text or any(ord(c) < 32 or ord(c) == 127 for c in text):
             return False
         return self._call(["send", "--surface", surface, text]) is not None
 

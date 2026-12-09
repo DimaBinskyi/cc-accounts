@@ -230,6 +230,16 @@ class CmuxCallTests(unittest.TestCase):
             self.assertFalse(cmux.send_text(SURFACE, text), repr(text))
         self.assertEqual(run.calls, [])
 
+    def test_send_text_refuses_a_backslash_because_cmux_reads_escape_sequences(self):
+        # `cmux send` turns a literal backslash-n into Enter: "a\\nb" submits "a".
+        cmux, run = _cmux()
+        for text in ("a\\nb", "\\n", "continue\\n", "a\\rb", "a\\tb", "\\", "C:\\dir"):
+            self.assertIn("\\", text)
+            self.assertFalse(cmux.send_text(SURFACE, text), repr(text))
+        self.assertEqual(run.calls, [])
+        self.assertTrue(cmux.send_text(SURFACE, "continue"))  # plain text still goes through
+        self.assertEqual(len(run.calls), 1)
+
     def test_send_text_refuses_other_control_characters(self):
         cmux, run = _cmux()
         for text in ("continue\x00", "\x1b", "a\tb", "\x03", "\x7f"):

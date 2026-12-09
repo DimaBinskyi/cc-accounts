@@ -136,6 +136,8 @@ class ShapeTests(unittest.TestCase):
     def test_stay_reasons(self):
         self.assertEqual(decide(snap("kz", lock="kz")).reason, "locked")
         self.assertEqual(decide(snap("kz", auto=False)).reason, "auto-off")
+        self.assertEqual(decide(snap("kz", lock="kz", active_can_spend=True)).reason, "locked-can-spend")
+        self.assertEqual(decide(snap("kz", auto=False, active_can_spend=True)).reason, "auto-off-can-spend")
         paced = decide(snap("kz", [acct("kz", 95, 8), acct("pers", 62, 13)], last_auto_switch_at=99500))
         self.assertEqual(paced.reason, "paced")
 
@@ -167,12 +169,35 @@ class UnknownActiveTests(unittest.TestCase):
 
 class LockAndAutoTests(unittest.TestCase):
     def test_lock_beats_paid_usage(self):
+        # Stays and pauses nothing, but the reason tells the watcher that money may be spent.
         a = decide(snap("kz", lock="kz", active_can_spend=True))
-        self.assertEqual((a.kind, a.pause_active), ("stay", ""))
+        self.assertEqual((a.kind, a.target, a.pause_active, a.continue_panes), ("stay", None, "", False))
+        self.assertEqual(a.reason, "locked-can-spend")
+
+    def test_lock_without_paid_usage_has_the_plain_reason(self):
+        a = decide(snap("kz", lock="kz"))
+        self.assertEqual((a.kind, a.pause_active, a.reason), ("stay", "", "locked"))
 
     def test_auto_off_beats_paid_usage(self):
         a = decide(snap("kz", auto=False, active_can_spend=True))
-        self.assertEqual((a.kind, a.pause_active), ("stay", ""))
+        self.assertEqual((a.kind, a.target, a.pause_active, a.continue_panes), ("stay", None, "", False))
+        self.assertEqual(a.reason, "auto-off-can-spend")
+
+    def test_auto_off_without_paid_usage_has_the_plain_reason(self):
+        a = decide(snap("kz", auto=False))
+        self.assertEqual((a.kind, a.pause_active, a.reason), ("stay", "", "auto-off"))
+
+    def test_lock_is_reported_before_auto_off_when_both_apply(self):
+        a = decide(snap("kz", lock="kz", auto=False, active_can_spend=True))
+        self.assertEqual(a.reason, "locked-can-spend")
+        a = decide(snap("kz", lock="kz", auto=False))
+        self.assertEqual(a.reason, "locked")
+
+    def test_lock_and_auto_off_stay_even_at_a_wall_that_can_spend(self):
+        accounts = [acct("kz", 100, 8), acct("pers", 62, 13)]
+        for extra in ({"lock": "kz"}, {"auto": False}):
+            a = decide(snap("kz", accounts, active_stalled=True, active_can_spend=True, **extra))
+            self.assertEqual((a.kind, a.target, a.pause_active, a.continue_panes), ("stay", None, "", False))
 
     def test_an_empty_lock_still_counts_as_set(self):
         # `lock` is Optional[str]; only None means "no lock". An empty name is a lock we cannot read: stay.
@@ -262,10 +287,26 @@ class PaidUsageTests(unittest.TestCase):
         a = decide(snap("kz", [acct("kz", 96, 8), acct("pers", 62, 13)], active_can_spend=True))
         self.assertEqual((a.kind, a.continue_panes), ("switch", False))
 
-    def test_paid_usage_last_fallback_at_a_wall_continues_the_panes(self):
-        a = decide(snap("kz", [acct("kz", 100, 8), acct("pers", 10, 13, out_until=100600)],
+    def test_paid_usage_at_a_wall_to_a_candidate_that_is_not_below_continues_the_panes(self):
+        a = decide(snap("kz", [acct("kz", 100, 8), acct("pers", 97, 13)],
                         active_stalled=True, active_can_spend=True))
         self.assertEqual((a.kind, a.target, a.continue_panes), ("switch", "pers", True))
+
+    def test_paid_usage_last_fallback_at_a_wall_does_not_continue_the_panes(self):
+        # The fallback target is out itself: leave the account that spends, but type nothing into the panes.
+        for pers in (acct("pers", 10, 13, out_until=100600), acct("pers", 100, 13), acct("pers", 10, 100)):
+            a = decide(snap("kz", [acct("kz", 100, 8), pers], active_stalled=True, active_can_spend=True))
+            self.assertEqual((a.kind, a.target, a.reason, a.pause_active, a.continue_panes),
+                             ("switch", "pers", "paid-usage", "paid-usage", False))
+
+    def test_no_flip_back_once_the_departed_account_is_paused(self):
+        # kz -> pers happened and the watcher paused kz (ineligible). pers can spend too, but there is
+        # no other eligible account to go to: stay and keep the pause signal. Without that pause
+        # two out accounts that both can spend would swap logins every tick.
+        a = decide(snap("pers", [acct("kz", 100, 8, eligible=False), acct("pers", 100, 13)],
+                        active_stalled=True, active_can_spend=True))
+        self.assertEqual((a.kind, a.target, a.pause_active, a.continue_panes),
+                         ("stay", None, "paid-usage", False))
 
     def test_paid_usage_without_a_target_at_a_wall_stays_and_does_not_continue(self):
         a = decide(snap("kz", [acct("kz", 100, 8), acct("pers", 10, 13, eligible=False)],

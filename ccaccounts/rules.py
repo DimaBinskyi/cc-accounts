@@ -11,13 +11,14 @@ Words used below:
 `Snapshot.accounts` is in priority order, first = most preferred; "first" and "ties" below refer to it.
 
 Rules, first match wins (`stay` and `wait` carry no target; `continue_panes` is set only when the switch
-leaves an account that is at a wall, i.e. out or stalled: rule 4, and rule 3 in that case):
-    1  a lock is set                        stay
-    2  automatic switching is off           stay
+leaves an account that is at a wall, i.e. out or stalled, for one with room: rule 4, and rule 3 then):
+    1  a lock is set                        stay ("locked-can-spend" if the active account can spend)
+    2  automatic switching is off           stay ("auto-off-can-spend" if it can spend)
     3  the active account can spend money   switch to the first below candidate, else the candidate with
                                             the lowest p5, else the eligible other account that is back
-                                            soonest; `pause_active="paid-usage"` either way; a switch
-                                            continues the panes if the active account is out or stalled
+                                            soonest; `pause_active="paid-usage"` either way; no pacing;
+                                            the switch continues the panes if the active account is out
+                                            or stalled and the target is a candidate (not the fallback)
     4  the active account is out or stalled switch (wall) to the first below candidate, else the candidate
                                             with the lowest p5; none: wait. Ignores pacing.
     5  the active account is at or above   switch (early-5h / early-week) to the first below candidate if
@@ -103,10 +104,12 @@ def decide(s: Snapshot) -> Action:
     active_index = names.index(s.active)
     active = s.accounts[active_index]
 
+    # A lock and "auto off" are the owner's explicit choice: stay, and pause nothing (the account stays
+    # signed in, so pausing would not stop it spending). The `-can-spend` reasons carry the signal out.
     if s.lock is not None:
-        return Action("stay", reason="locked")
+        return Action("stay", reason="locked-can-spend" if s.active_can_spend else "locked")
     if not s.auto:
-        return Action("stay", reason="auto-off")
+        return Action("stay", reason="auto-off-can-spend" if s.active_can_spend else "auto-off")
 
     others = [a for a in s.accounts if a.name != s.active]
     candidates = [a for a in others if _is_candidate(a, s.now)]
@@ -123,8 +126,9 @@ def decide(s: Snapshot) -> Action:
                 target = min(eligible_others, key=lambda a: a.out_until)
         if target is None:
             return Action("stay", reason="no-target", pause_active="paid-usage")
+        # Panes are continued only when they were stalled and the target has room to run them.
         return Action("switch", target=target.name, reason="paid-usage", pause_active="paid-usage",
-                      continue_panes=at_wall)
+                      continue_panes=at_wall and _is_candidate(target, s.now))
 
     if at_wall:
         target = _pick(candidates, s.th5, s.th7)

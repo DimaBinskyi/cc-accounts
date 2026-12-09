@@ -337,6 +337,12 @@ def bar_conf(s: Settings, st: State, login_ends: Dict[str, int], now: int) -> st
     return "".join(line + "\n" for line in lines)
 
 
+def bar_conf_plain(s: Settings) -> str:
+    """The accounts file without the tool: `email|name|label|` per account, no marks and no note line
+    (what `uninstall` leaves, since nothing keeps marks up to date any more)."""
+    return "".join("%s|%s|%s|\n" % (_field(a.email), a.name, _field(a.label)) for a in s.accounts)
+
+
 def write_bar_conf(p: Paths, text: str) -> bool:
     """Write the accounts file atomically, only when its content differs. Returns whether it changed."""
     try:

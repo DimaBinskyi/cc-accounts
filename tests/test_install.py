@@ -5,6 +5,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -36,6 +37,10 @@ ENDS = ts(2027, 1, 7, 12)
 OFF_LINE = 'automatic switching is OFF: turn it on with "acct auto on"'
 OLD_SCRIPT, OLD_HARNESS = b"#!/bin/bash\necho old bar\n", b"#!/bin/bash\necho old harness\n"
 REPO_BAR = install.REPO / "statusline"
+NOT_RUN_7_8 = "     steps not run: 7 skills, 8 launch agent"
+NOT_RUN_5_8 = "     steps not run: 5 link, 6 status bar, 7 skills, 8 launch agent"
+REFRESH_NOTE = ('     note: add "refreshInterval": 60 to statusLine in settings.json, or stalled panes are '
+                'forgotten after two hours')
 
 
 def login(uuid, tag, sub="team"):
@@ -111,6 +116,7 @@ class FakeRun:
         self.lock_free = []                           # for each call: was the store lock free?
         self.harness_saw = []                         # the installed script and harness when the harness ran
         self.harness = (0, "all cases printed a bar and exited 0\n")
+        self.harness_err = ""                         # what the harness writes on stderr
         self.bootout = (3, "Boot-out failed: 3: No such process\n")
         self.bootstrap = [(0, "")]                    # answers in turn; the last one repeats
 
@@ -131,7 +137,7 @@ class FakeRun:
         else:
             raise AssertionError("an unexpected process was started: %r" % (argv,))
         return CompletedProcess(argv, code, stdout=text if argv[0] == "/bin/bash" else "",
-                                stderr="" if argv[0] == "/bin/bash" else text)
+                                stderr=self.harness_err if argv[0] == "/bin/bash" else text)
 
     def launchctl(self):
         return [c for c in self.calls if c[0] == "launchctl"]
@@ -172,6 +178,7 @@ class InstallTestCase(unittest.TestCase):
 
         self.p = Paths.from_env()
         self.where = install.Where.from_env()
+        self.app = self.p.home / "app"
         self.p.claude_dir.mkdir(parents=True)
         self.p.claude_json.parent.mkdir(parents=True)
         self.cbin.mkdir()
@@ -332,7 +339,7 @@ class OutputTests(InstallTestCase):
     def test_each_step_prints_one_numbered_line_in_order(self):
         lines = self.ok()
         numbered = [l for l in lines if re.match(r"\d\. ", l)]
-        self.assertEqual([l[0] for l in numbered], list("1234567"), "\n".join(lines))
+        self.assertEqual([l[0] for l in numbered], list("12345678"), "\n".join(lines))
         self.assertEqual(lines[-1], OFF_LINE)
 
     def test_step_lines_name_what_was_done(self):
@@ -340,11 +347,12 @@ class OutputTests(InstallTestCase):
         self.assertEqual(self.step(lines, 1), "1. home folder %s is ready" % self.p.home)
         self.assertEqual(self.step(lines, 2), "2. migrated kz, pers; the signed-in login is account kz")
         self.assertEqual(self.step(lines, 3), "3. claude is at %s" % self.claude)
-        self.assertEqual(self.step(lines, 4), "4. %s -> %s" % (self.where.bin_link, install.REPO / "acct"))
-        self.assertEqual(self.step(lines, 5), "5. status bar installed (earlier files, if any, are in %s)"
+        self.assertEqual(self.step(lines, 4), "4. program copied to %s" % self.app)
+        self.assertEqual(self.step(lines, 5), "5. %s -> %s" % (self.where.bin_link, self.app / "acct"))
+        self.assertEqual(self.step(lines, 6), "6. status bar installed (earlier files, if any, are in %s)"
                          % self.where.backups)
-        self.assertEqual(self.step(lines, 6), "6. skills usage and acct copied to %s" % self.where.skills_dir)
-        self.assertEqual(self.step(lines, 7), "7. launch agent com.dmytro.cc-accounts loaded; it runs the watcher")
+        self.assertEqual(self.step(lines, 7), "7. skills usage and acct copied to %s" % self.where.skills_dir)
+        self.assertEqual(self.step(lines, 8), "8. launch agent com.dmytro.cc-accounts loaded; it runs the watcher")
 
     def test_home_is_private(self):
         self.ok()
@@ -389,7 +397,7 @@ class MigrationTests(InstallTestCase):
         self.assertIn("kz: not migrated", text)
         self.assertIn("the spike item was left in place", text)
         self.assertEqual(self.step(lines, 2), "2. migrated pers; attention needed for 1 spike item (see below)")
-        self.assertTrue(any(l.startswith("7. ") for l in lines), "the other steps still ran")
+        self.assertTrue(any(l.startswith("8. ") for l in lines), "the other steps still ran")
 
     def test_a_parked_copy_that_does_not_read_back_identically_keeps_the_spike_item(self):
         del self.kc.items[LIVE]
@@ -725,20 +733,132 @@ class ClaudeTests(InstallTestCase):
         self.assertEqual(self.settings().claude_bin, str(self.claude))
 
 
-# ------------------------------------------------------------------------------- step 4: the link
+# ------------------------------------------------------------------------------- step 4: the copy
+
+COPIED_PARTS = ("ccaccounts", "acct", "statusline", "skills")
+
+
+def files_under(root):
+    """Every file under `root`, as paths relative to it."""
+    return sorted(str(f.relative_to(root)) for f in root.rglob("*") if f.is_file())
+
+
+class CopyTests(InstallTestCase):
+    """Ruling R30: the installed tool runs from a copy in <home>/app, not from the working tree."""
+
+    def fake_repo(self):
+        """A repository like the real one, with byte-code folders and files that are not the program."""
+        repo = self.tmp / "repo"
+        for part in ("ccaccounts", "statusline", "skills"):
+            shutil.copytree(str(install.REPO / part), str(repo / part), ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(str(install.REPO / "acct"), str(repo / "acct"))
+        for folder in (repo / "ccaccounts" / "__pycache__", repo / "statusline" / "__pycache__"):
+            folder.mkdir()
+            (folder / "cli.cpython-39.pyc").write_bytes(b"\0compiled")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_x.py").write_text("# a test\n")
+        (repo / "README.md").write_text("# readme\n")
+        patcher = mock.patch.object(install, "REPO", repo)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return repo
+
+    def test_the_copy_holds_the_four_parts_and_no_byte_code(self):
+        repo = self.fake_repo()
+        self.ok()
+        self.assertEqual(sorted(e.name for e in self.app.iterdir()), sorted(COPIED_PARTS))
+        expected = [f for f in files_under(repo) if f.split("/")[0] in COPIED_PARTS and "__pycache__" not in f]
+        self.assertEqual(files_under(self.app), expected)
+        for name in expected:
+            self.assertEqual((self.app / name).read_bytes(), (repo / name).read_bytes(), name)
+        self.assertTrue(os.access(str(self.app / "acct"), os.X_OK))
+        self.assertEqual([e for e in self.app.rglob("__pycache__")], [])
+
+    def test_the_link_the_launch_agent_the_bar_and_the_skills_use_the_copy(self):
+        real_copy = install._copy_program
+
+        def copy_then_mark(p, say):
+            done = real_copy(p, say)
+            (self.app / "statusline" / "statusline.sh").write_bytes(b"#!/bin/bash\necho from the copy\n")
+            (self.app / "skills" / "usage" / "SKILL.md").write_text("from the copy\n")
+            return done
+
+        with mock.patch.object(install, "_copy_program", side_effect=copy_then_mark):
+            self.ok()
+        self.assertEqual(os.readlink(str(self.where.bin_link)), str(self.app / "acct"))
+        plist = plistlib.loads((self.where.launch_agents / "com.dmytro.cc-accounts.plist").read_bytes())
+        self.assertEqual(plist["ProgramArguments"], ["/usr/bin/python3", "-I", str(self.app / "acct"), "watch"])
+        self.assertEqual(self.where.statusline.read_bytes(), b"#!/bin/bash\necho from the copy\n")
+        self.assertEqual((self.where.skills_dir / "usage" / "SKILL.md").read_text(), "from the copy\n")
+
+    def test_a_second_run_replaces_the_copy_as_a_whole(self):
+        repo = self.fake_repo()
+        self.ok()
+        (self.app / "ccaccounts" / "left-over.py").write_text("# not in the repository\n")
+        (repo / "ccaccounts" / "paths.py").write_text("# changed\n")
+        lines = self.ok()
+        self.assertEqual(self.step(lines, 4), "4. program copied to %s" % self.app)
+        self.assertFalse((self.app / "ccaccounts" / "left-over.py").exists())
+        self.assertEqual((self.app / "ccaccounts" / "paths.py").read_text(), "# changed\n")
+        self.assertEqual(sorted(e.name for e in self.p.home.iterdir() if e.name.startswith("app")), ["app"])
+
+    def test_a_failed_copy_keeps_the_previous_one_and_stops_the_install(self):
+        self.ok()
+        before = {name: (self.app / name).read_bytes() for name in files_under(self.app)}
+        calls_before = len(self.run.calls)
+        with mock.patch.object(install.shutil, "copytree", side_effect=OSError(28, "No space left on device")):
+            code, lines = self.go()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.step(lines, 4), "4. the program could not be copied to %s: No space left on device; "
+                                              "the previous copy stays" % self.app)
+        self.assertIn(NOT_RUN_5_8, lines)
+        for number in (5, 6, 7, 8):
+            self.assertFalse([l for l in lines if l.startswith("%d. " % number)], lines)
+        self.assertEqual({name: (self.app / name).read_bytes() for name in files_under(self.app)}, before)
+        self.assertEqual(sorted(e.name for e in self.p.home.iterdir() if e.name.startswith("app")), ["app"])
+        self.assertEqual(self.run.calls[calls_before:], [])
+
+    def test_a_failed_first_copy_leaves_nothing_behind(self):
+        with mock.patch.object(install.shutil, "copytree", side_effect=OSError(13, "Permission denied")):
+            code, lines = self.go()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.step(lines, 4), "4. the program could not be copied to %s: Permission denied; "
+                                              "there was no copy before" % self.app)
+        self.assertEqual(sorted(e.name for e in self.p.home.iterdir() if e.name.startswith("app")), [])
+        self.assertFalse(os.path.lexists(str(self.where.bin_link)))
+
+    def test_an_interrupted_copy_leaves_the_previous_one_and_no_temporary_folder(self):
+        self.ok()
+        with mock.patch.object(install.shutil, "copytree", side_effect=KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                self.go()
+        self.assertTrue((self.app / "acct").is_file())
+        self.assertEqual(sorted(e.name for e in self.p.home.iterdir() if e.name.startswith("app")), ["app"])
+
+    def test_nothing_is_written_into_the_repository(self):
+        repo = self.fake_repo()
+        before = files_under(repo)
+        self.ok()
+        self.ok()
+        self.assertEqual(files_under(repo), before)
+        self.assertEqual(sorted(e.name for e in repo.iterdir()),
+                         ["README.md", "acct", "ccaccounts", "skills", "statusline", "tests"])
+
+
+# ------------------------------------------------------------------------------- step 5: the link
 
 class LinkTests(InstallTestCase):
-    def test_the_link_points_to_the_repository_launcher(self):
+    def test_the_link_points_to_the_launcher_of_the_copy(self):
         self.ok()
         self.assertTrue(self.where.bin_link.is_symlink())
-        self.assertEqual(os.readlink(str(self.where.bin_link)), str(install.REPO / "acct"))
-        self.assertTrue((install.REPO / "acct").is_file())
+        self.assertEqual(os.readlink(str(self.where.bin_link)), str(self.app / "acct"))
+        self.assertTrue((self.app / "acct").is_file())
 
     def test_an_existing_link_is_replaced(self):
         self.where.bin_link.parent.mkdir(parents=True)
         os.symlink(str(self.tmp / "somewhere-else"), str(self.where.bin_link))
         self.ok()
-        self.assertEqual(os.readlink(str(self.where.bin_link)), str(install.REPO / "acct"))
+        self.assertEqual(os.readlink(str(self.where.bin_link)), str(self.app / "acct"))
 
     def test_a_regular_file_at_the_link_path_is_not_replaced(self):
         self.where.bin_link.parent.mkdir(parents=True)
@@ -747,8 +867,8 @@ class LinkTests(InstallTestCase):
         self.assertEqual(code, 1)
         self.assertFalse(self.where.bin_link.is_symlink())
         self.assertEqual(self.where.bin_link.read_text(), "my own acct\n")
-        self.assertIn("is a file, not a link", self.step(lines, 4))
-        self.assertTrue(any(l.startswith("7. ") for l in lines), "the other steps still ran")
+        self.assertIn("is a file, not a link", self.step(lines, 5))
+        self.assertTrue(any(l.startswith("8. ") for l in lines), "the other steps still ran")
 
     def test_a_link_that_cannot_be_made_is_one_line_and_exit_1(self):
         self.where.bin_link.parent.mkdir(parents=True)
@@ -756,10 +876,10 @@ class LinkTests(InstallTestCase):
         self.addCleanup(self.where.bin_link.parent.chmod, 0o700)
         code, lines = self.go()
         self.assertEqual(code, 1)
-        self.assertTrue(self.step(lines, 4).startswith("4. could not link %s: " % self.where.bin_link))
+        self.assertTrue(self.step(lines, 5).startswith("5. could not link %s: " % self.where.bin_link))
 
 
-# ------------------------------------------------------------------------------- step 5: status bar
+# ------------------------------------------------------------------------------- step 6: status bar
 
 class StatusBarTests(InstallTestCase):
     def test_the_repository_files_are_copied_over_executable(self):
@@ -795,10 +915,11 @@ class StatusBarTests(InstallTestCase):
         self.assertEqual(self.where.statusline_test.read_bytes(), OLD_HARNESS)
         self.assertEqual(mode_of(self.where.statusline), 0o755)
         self.assertEqual(mode_of(self.where.statusline_test), 0o644)
-        self.assertEqual(self.step(lines, 5), "5. the status bar test failed (exit 1); the earlier files are back")
+        self.assertEqual(self.step(lines, 6), "6. the status bar test failed (exit 1); the earlier files are back")
         self.assertIn("     FAILED the second case", lines)
+        self.assertIn(NOT_RUN_7_8, lines)
         self.assertNotIn("\x1b", "\n".join(lines))
-        for number in (6, 7):                                          # the install stopped here
+        for number in (7, 8):                                          # the install stopped here
             self.assertFalse([l for l in lines if l.startswith("%d. " % number)], lines)
         self.assertFalse(self.where.skills_dir.exists())
         self.assertFalse((self.where.launch_agents / "com.dmytro.cc-accounts.plist").exists())
@@ -810,7 +931,7 @@ class StatusBarTests(InstallTestCase):
         self.assertEqual(code, 1)
         self.assertFalse(self.where.statusline.exists())
         self.assertFalse(self.where.statusline_test.exists())
-        self.assertEqual(self.step(lines, 5), "5. the status bar test failed (exit 2); the earlier files are back")
+        self.assertEqual(self.step(lines, 6), "6. the status bar test failed (exit 2); the earlier files are back")
 
     def test_a_harness_that_cannot_run_restores_too(self):
         self.write_old_bar()
@@ -821,7 +942,7 @@ class StatusBarTests(InstallTestCase):
         code, lines = self.go(run=broken)
         self.assertEqual(code, 1)
         self.assertEqual(self.where.statusline.read_bytes(), OLD_SCRIPT)
-        self.assertTrue(self.step(lines, 5).startswith("5. the status bar test could not run"))
+        self.assertTrue(self.step(lines, 6).startswith("6. the status bar test could not run"))
 
     def test_the_accounts_file_is_not_written_after_a_failed_status_bar(self):
         self.run.harness = (1, "")
@@ -833,7 +954,7 @@ class StatusBarTests(InstallTestCase):
         calls_before = len(self.run.calls)
         backups_before = sorted(self.where.backups.iterdir()) if self.where.backups.exists() else []
         lines = self.ok()
-        self.assertEqual(self.step(lines, 5), "5. status bar already up to date")
+        self.assertEqual(self.step(lines, 6), "6. status bar already up to date")
         self.assertEqual([c for c in self.run.calls[calls_before:] if c[0] == "/bin/bash"], [])
         self.assertEqual(sorted(self.where.backups.iterdir()) if self.where.backups.exists() else [], backups_before)
 
@@ -846,10 +967,111 @@ class StatusBarTests(InstallTestCase):
         self.assertEqual(self.where.statusline.read_bytes(), OLD_SCRIPT)
         self.assertEqual(self.where.statusline_test.read_bytes(), OLD_HARNESS)
         self.assertEqual(self.run.calls, [])
-        self.assertTrue(self.step(lines, 5).startswith("5. the status bar could not be installed: "))
+        self.assertTrue(self.step(lines, 6).startswith("6. the status bar could not be installed: "))
+
+    # --- M12.3: any interruption puts the earlier files back
+
+    def test_an_interruption_during_the_status_bar_test_puts_the_earlier_files_back(self):
+        self.write_old_bar()
+
+        def interrupted(argv, **kwargs):
+            if argv[0] == "/bin/bash":
+                raise KeyboardInterrupt()
+            return self.run(argv, **kwargs)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.go(run=interrupted)
+        self.assertEqual(self.where.statusline.read_bytes(), OLD_SCRIPT)
+        self.assertEqual(self.where.statusline_test.read_bytes(), OLD_HARNESS)
+        self.assertEqual(mode_of(self.where.statusline_test), 0o644)
+        self.assertEqual(self.step(self.go()[1], 6),               # the next run tests the new bar again
+                         "6. status bar installed (earlier files, if any, are in %s)" % self.where.backups)
+
+    def test_an_interruption_while_writing_the_bar_puts_the_earlier_files_back(self):
+        self.write_old_bar()
+        real_put = install._put
+
+        def put_then_stop(path, data, mode):
+            real_put(path, data, mode)
+            if path == self.where.statusline:
+                raise KeyboardInterrupt()
+
+        with mock.patch.object(install, "_put", side_effect=put_then_stop):
+            with self.assertRaises(KeyboardInterrupt):
+                self.go()
+        self.assertEqual(self.where.statusline.read_bytes(), OLD_SCRIPT)
+
+    # --- M12.4: a failing test always says why, and what was not run
+
+    def test_a_failing_test_without_a_failed_line_shows_its_first_error_line(self):
+        self.run.harness = (127, "starting\n")
+        self.run.harness_err = "\nstatusline.sh: line 3: jq: command not found\nsecond line\n"
+        code, lines = self.go()
+        self.assertEqual(code, 1)
+        at = lines.index(self.step(lines, 6))
+        self.assertEqual(lines[at + 1:at + 3], ["     statusline.sh: line 3: jq: command not found", NOT_RUN_7_8])
+
+    def test_a_failing_test_without_a_failed_line_or_errors_shows_its_last_output_line(self):
+        self.run.harness = (1, "ok      one\nthe bar printed nothing\n\n")
+        code, lines = self.go()
+        at = lines.index(self.step(lines, 6))
+        self.assertEqual(lines[at + 1:at + 3], ["     the bar printed nothing", NOT_RUN_7_8])
+
+    def test_a_failing_test_that_says_nothing_still_names_the_steps_not_run(self):
+        self.run.harness = (2, "")
+        code, lines = self.go()
+        at = lines.index(self.step(lines, 6))
+        self.assertEqual(lines[at + 1], NOT_RUN_7_8)
+
+    def test_a_status_bar_that_cannot_be_installed_names_the_steps_not_run(self):
+        self.where.backups.parent.mkdir(parents=True, exist_ok=True)
+        self.where.backups.write_text("a file where the folder should be")
+        self.write_old_bar()
+        code, lines = self.go()
+        self.assertIn(NOT_RUN_7_8, lines)
+
+    # --- item 27: the refresh interval of the status line is checked, never written
+
+    def write_claude_settings(self, text):
+        path = self.p.claude_dir / "settings.json"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def note_after_step_6(self, lines):
+        at = lines.index(self.step(lines, 6))
+        return lines[at + 1] == REFRESH_NOTE
+
+    def test_a_missing_or_long_refresh_interval_gets_a_note_under_the_status_bar_line(self):
+        for label, settings in (
+                ("no statusLine", {"model": "x"}),
+                ("no refreshInterval", {"statusLine": {"type": "command", "command": "~/.claude/statusline.sh"}}),
+                ("over 120", {"statusLine": {"type": "command", "refreshInterval": 121}}),
+                ("not a number", {"statusLine": {"refreshInterval": "60"}})):
+            with self.subTest(label):
+                path = self.write_claude_settings(json.dumps(settings))
+                before = (path.read_bytes(), path.stat().st_mtime_ns)
+                code, lines = self.go()
+                self.assertEqual(code, 0)
+                self.assertTrue(self.note_after_step_6(lines), "\n".join(lines))
+                self.assertEqual(lines.count(REFRESH_NOTE), 1)
+                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)    # never written
+
+    def test_a_short_refresh_interval_gets_no_note(self):
+        for value in (60, 120, 1):
+            with self.subTest(value):
+                self.write_claude_settings(json.dumps({"statusLine": {"type": "command", "refreshInterval": value}}))
+                self.assertNotIn(REFRESH_NOTE, self.ok())
+
+    def test_a_missing_or_unreadable_settings_file_gets_no_note(self):
+        self.assertNotIn(REFRESH_NOTE, self.ok())
+        self.write_claude_settings("{ not json")
+        self.assertNotIn(REFRESH_NOTE, self.ok())
+        self.write_claude_settings("[1, 2]")
+        self.assertNotIn(REFRESH_NOTE, self.ok())
+        self.assertEqual((self.p.claude_dir / "settings.json").read_text(), "[1, 2]")
 
 
-# ------------------------------------------------------------------------------- step 6: skills
+# ------------------------------------------------------------------------------- step 7: skills
 
 SKILL_USAGE = """---
 name: usage
@@ -887,9 +1109,19 @@ class SkillTests(InstallTestCase):
         self.assertEqual((self.where.skills_dir / "mine" / "SKILL.md").read_text(), "mine\n")
 
 
-# ------------------------------------------------------------------------------- step 7: launch agent
+# ------------------------------------------------------------------------------- step 8: launch agent
 
 BASE_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+
+def path_with(claude):
+    """The agent's PATH entries for a `claude` at `claude`: the system folders, then its folder and the
+    folder of the program it points to (once each)."""
+    entries = BASE_PATH.split(":")
+    for folder in (os.path.dirname(str(claude)), os.path.dirname(os.path.realpath(str(claude)))):
+        if folder not in entries:
+            entries.append(folder)
+    return entries
 
 
 class AgentTests(InstallTestCase):
@@ -904,13 +1136,14 @@ class AgentTests(InstallTestCase):
         log = str(self.p.home / "watcher.stderr.log")
         self.assertEqual(self.plist(), {
             "Label": "com.dmytro.cc-accounts",
-            "ProgramArguments": ["/usr/bin/python3", "-I", str(install.REPO / "acct"), "watch"],
+            "ProgramArguments": ["/usr/bin/python3", "-I", str(self.app / "acct"), "watch"],
             "RunAtLoad": True,
             "KeepAlive": True,
             "ExitTimeOut": 90,
             "ThrottleInterval": 10,
             "ProcessType": "Background",
-            "EnvironmentVariables": {"PATH": str(self.cbin) + ":" + BASE_PATH},
+            "Umask": 0o077,
+            "EnvironmentVariables": {"PATH": ":".join(path_with(self.claude))},
             "StandardOutPath": log,
             "StandardErrorPath": log,
         })
@@ -921,6 +1154,27 @@ class AgentTests(InstallTestCase):
         self.claude.unlink()
         self.ok()
         self.assertEqual(self.plist()["EnvironmentVariables"], {"PATH": BASE_PATH})
+
+    def test_the_path_has_the_system_folders_first_then_the_link_and_the_program_behind_it(self):
+        native = self.tmp / "node" / "lib" / "claude-code" / "bin"
+        native.mkdir(parents=True)
+        (native / "claude.exe").write_text("native\n")
+        (native / "claude.exe").chmod(0o755)
+        self.claude.unlink()
+        os.symlink(str(native / "claude.exe"), str(self.claude))
+        self.ok()
+        entries = self.plist()["EnvironmentVariables"]["PATH"].split(":")
+        self.assertEqual(entries[:5], BASE_PATH.split(":"))
+        self.assertEqual(entries[5:], [str(self.cbin), os.path.dirname(os.path.realpath(str(native / "claude.exe")))])
+
+    def test_a_claude_folder_that_is_a_system_folder_is_not_listed_twice(self):
+        plist = install.agent_plist(self.p, "/usr/local/bin/claude-that-is-not-there")
+        self.assertEqual(plist["EnvironmentVariables"]["PATH"], BASE_PATH)
+
+    def test_the_watcher_log_launchd_creates_is_private(self):
+        self.ok()
+        self.assertEqual(self.plist()["Umask"], 0o077)
+        self.assertEqual(self.plist()["Umask"], 63)
 
     def test_launchctl_boots_the_old_agent_out_then_bootstraps_the_new_one(self):
         self.ok()
@@ -948,7 +1202,7 @@ class AgentTests(InstallTestCase):
         self.run.bootstrap = [(5, "Bootstrap failed: 5: Input/output error\n")]
         code, lines = self.go()
         self.assertEqual(code, 1)
-        self.assertEqual(self.step(lines, 7), "7. launch agent could not be loaded: Bootstrap failed: 5: "
+        self.assertEqual(self.step(lines, 8), "8. launch agent could not be loaded: Bootstrap failed: 5: "
                                               "Input/output error")
         self.assertTrue(self.plist_path().exists(), "the plist stays written")
 
@@ -958,7 +1212,7 @@ class AgentTests(InstallTestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len([c for c in self.run.calls if c[:2] == ["launchctl", "bootstrap"]]), 2)
         self.assertEqual(self.sleeps, [install.BOOTSTRAP_WAIT])
-        self.assertTrue(self.step(lines, 7).startswith("7. launch agent com.dmytro.cc-accounts loaded"))
+        self.assertTrue(self.step(lines, 8).startswith("8. launch agent com.dmytro.cc-accounts loaded"))
 
     def test_bootstrap_gives_up_after_a_few_tries(self):
         self.run.bootstrap = [(5, "Bootstrap failed: 5: Input/output error\n")]
@@ -985,10 +1239,10 @@ class TwiceTests(InstallTestCase):
         self.assertEqual(self.kc.items, items)
         self.assertEqual([k for k in self.tree() if k.endswith(".tmp")], [])
         self.assertEqual(self.step(second_lines, 2), "2. nothing to migrate")
-        self.assertEqual(self.step(second_lines, 5), "5. status bar already up to date")
-        self.assertEqual(self.step(second_lines, 4),
-                         "4. %s already points to %s" % (self.where.bin_link, install.REPO / "acct"))
-        for number in (1, 3, 6, 7):
+        self.assertEqual(self.step(second_lines, 6), "6. status bar already up to date")
+        self.assertEqual(self.step(second_lines, 5),
+                         "5. %s already points to %s" % (self.where.bin_link, self.app / "acct"))
+        for number in (1, 3, 4, 7, 8):
             self.assertEqual(self.step(second_lines, number), self.step(first_lines, number))
         again = [c for c in self.run.calls[calls_before:]]              # only the agent is reloaded
         self.assertEqual([c[:2] for c in again], [["launchctl", "bootout"], ["launchctl", "bootstrap"]])
@@ -1015,6 +1269,64 @@ class UninstallTests(InstallTestCase):
                       % self.p.home, lines)
         self.assertTrue(any("status bar" in l and "not restored" in l for l in lines), lines)
         self.assertTrue(self.where.statusline.exists(), "the new status bar stays")
+        self.assertFalse(self.app.exists())
+        self.assertIn("removed %s" % self.app, lines)
+
+    def test_uninstall_says_the_launch_agent_was_removed_and_claims_no_stop(self):
+        self.ok()
+        code, lines = self.take_down()
+        self.assertIn("launch agent removed", lines)
+        self.assertFalse([l for l in lines if "stopped" in l], lines)
+
+    def test_uninstall_with_a_plist_that_cannot_be_removed_does_not_say_removed(self):
+        self.ok()
+        self.where.launch_agents.chmod(0o500)
+        self.addCleanup(self.where.launch_agents.chmod, 0o700)
+        code, lines = self.take_down()
+        self.assertEqual(code, 1)
+        self.assertNotIn("launch agent removed", lines)
+        self.assertTrue(any(l.startswith("could not remove %s" % (self.where.launch_agents / "com.dmytro.cc-accounts.plist"))
+                            for l in lines), lines)
+
+    def test_uninstall_removes_only_the_skill_files_the_program_has(self):
+        self.ok()
+        (self.where.skills_dir / "usage" / "notes.md").write_text("the owner's notes\n")
+        (self.where.skills_dir / "usage" / "extra").mkdir()
+        (self.where.skills_dir / "usage" / "extra" / "more.md").write_text("more\n")
+        code, lines = self.take_down()
+        self.assertEqual(code, 0, lines)
+        self.assertFalse((self.where.skills_dir / "usage" / "SKILL.md").exists())
+        self.assertEqual((self.where.skills_dir / "usage" / "notes.md").read_text(), "the owner's notes\n")
+        self.assertEqual((self.where.skills_dir / "usage" / "extra" / "more.md").read_text(), "more\n")
+        self.assertFalse((self.where.skills_dir / "acct").exists())          # nothing else was in it
+        self.assertIn("removed %s" % (self.where.skills_dir / "acct"), lines)
+        self.assertIn("removed the files of the tool from %s; the other files stay"
+                      % (self.where.skills_dir / "usage"), lines)
+
+    def test_uninstall_rewrites_the_accounts_file_with_the_account_lines_only(self):
+        self.ok()
+        self.edit_settings(lambda s: (setattr(s, "lock", "kz"), setattr(s.accounts[1], "paused", "manual")))
+        self.edit_state(lambda st: setattr(st, "last_switch", {"at": NOW, "from": "pers", "to": "kz", "reason": "wall"}))
+        with store.locked(self.p):
+            s, st = store.load_settings(self.p), store.load_state(self.p)
+            store.write_bar_conf(self.p, store.bar_conf(s, st, {}, NOW))
+        self.assertNotEqual(self.p.bar_conf.read_text().splitlines()[0], "kz@example.com|kz|Team|")   # marks
+        code, lines = self.take_down()
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(self.p.bar_conf.read_text(encoding="utf-8").splitlines(),
+                         ["kz@example.com|kz|Team|", "pers@example.com|pers|Max|"])
+        self.assertIn("the status bar's accounts file now lists the accounts without marks", lines)
+
+    def test_uninstall_writes_no_accounts_file_where_there_was_none(self):
+        code, lines = self.take_down()
+        self.assertFalse(self.p.bar_conf.exists())
+
+    def test_uninstall_removes_a_link_into_the_repository_left_by_an_older_install(self):
+        self.where.bin_link.parent.mkdir(parents=True)
+        os.symlink(str(install.REPO / "acct"), str(self.where.bin_link))
+        code, lines = self.take_down()
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.lexists(str(self.where.bin_link)))
 
     def test_uninstall_boots_the_agent_out_and_ignores_the_result(self):
         self.ok()
@@ -1059,7 +1371,7 @@ class CommandTests(InstallTestCase):
         code, out, err = self.acct("install")
         self.assertEqual((code, err), (0, ""), out)
         lines = out.splitlines()
-        self.assertEqual([l[0] for l in lines if re.match(r"\d\. ", l)], list("1234567"))
+        self.assertEqual([l[0] for l in lines if re.match(r"\d\. ", l)], list("12345678"))
         self.assertTrue(self.where.bin_link.is_symlink())
         self.assertEqual(self.names(), ["kz", "pers"])
         self.assertEqual(self.sleeps, [])
@@ -1070,7 +1382,7 @@ class CommandTests(InstallTestCase):
         code, out, err = self.acct("install")
         self.assertEqual(code, 1)
         self.assertEqual(err, "install finished with problems; see the lines above\n")
-        self.assertIn("4. ", out)
+        self.assertIn("5. ", out)
 
     def test_acct_uninstall_runs_the_uninstaller_and_never_touches_the_keychain(self):
         self.ok()

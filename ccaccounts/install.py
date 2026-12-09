@@ -1,20 +1,24 @@
 """`acct install` and `acct uninstall`: put the tool on this Mac and take it off again.
 
-`install` does seven steps and prints one line for each, starting with its number (a step that has more to
+`install` does eight steps and prints one line for each, starting with its number (a step that has more to
 tell adds indented lines below its own). It is safe to run twice: nothing changes the second time except that
-the launch agent is loaded again.
+the copy of the program is made again and the launch agent is loaded again.
 
     1  the home folder (0700)
     2  the spike's parked logins move into the tool's own Keychain items; then the signed-in login is adopted
     3  the absolute path of `claude` goes into the settings
-    4  the `acct` link
-    5  the status bar and its test run (a failing test puts the earlier files back and stops the install)
-    6  the two skills
-    7  the launch agent that runs `acct watch`
+    4  the program is copied to `<home>/app`: the installed tool runs from that copy, never from the working
+       tree, so editing the repository changes nothing until `acct install` runs again (ruling R30)
+    5  the `acct` link to the copy's launcher
+    6  the status bar from the copy and its test run (a failing test puts the earlier files back and stops the
+       install); then a read-only look at the status line's `refreshInterval`
+    7  the two skills from the copy
+    8  the launch agent that runs the copy's `acct watch`
 
-A step that fails prints why and the install goes on with the next one, then ends with exit code 1; only a
-failing status bar test stops it. Steps 2 and 3 hold the store lock; running `launchctl` or the status bar
-test never does. No line carries a token: lines name accounts and e-mail addresses only.
+A step that fails prints why and the install goes on with the next one, then ends with exit code 1; a failed
+copy and a failing status bar stop it, with one line naming the steps that were not run. Steps 2 and 3 hold
+the store lock; running `launchctl` or the status bar test never does. No line carries a token: lines name
+accounts and e-mail addresses only.
 
 Every place the installer touches is a field of `Where`, read from the environment, and every process it
 starts goes through the `run` it is given, so tests can point all of it at temporary folders.
@@ -43,7 +47,14 @@ SPIKE_ORDER = ("kz", "pers")                       # migrated first, in this ord
 SPIKE_LABELS = {"kz": "Team", "pers": "Max"}
 AGENT_LABEL = "com.dmytro.cc-accounts"
 SKILLS = ("usage", "acct")
-AGENT_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"      # after the folder of `claude`
+APP = "app"                                        # the copy of the program under Paths.home
+COPIED = ("ccaccounts", "acct", "statusline", "skills")     # what the copy holds (no __pycache__)
+AGENT_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"      # then the folders of `claude`
+AGENT_UMASK = 0o077                                # launchd creates the agent's log file private
+REFRESH_LIMIT = 120                                # seconds; a longer status line refresh forgets stalled panes
+REFRESH_NOTE = ('note: add "refreshInterval": 60 to statusLine in settings.json, or stalled panes are '
+                'forgotten after two hours')
+LATER_STEPS = ((5, "link"), (6, "status bar"), (7, "skills"), (8, "launch agent"))
 WATCHER_LOG = "watcher.stderr.log"                 # not watcher.log: the watcher writes and rotates that itself
 BOOTSTRAP_TRIES, BOOTSTRAP_WAIT = 3, 2             # `bootstrap` can fail while the agent just booted out is leaving
 HARNESS_TIMEOUT = 300                              # seconds
@@ -114,6 +125,16 @@ def _put(path: Path, data: bytes, mode: int) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+
+
+def app_dir(p: Paths) -> Path:
+    """Where the installed copy of the program lives."""
+    return p.home / APP
+
+
+def _not_run(after: int, say) -> None:
+    """The line under a step that stopped the install: which later steps were not run."""
+    say("     steps not run: " + ", ".join("%d %s" % step for step in LATER_STEPS if step[0] > after))
 
 
 def _launchctl(run: Callable, args: List[str]) -> Tuple[int, str]:
@@ -272,29 +293,83 @@ def _claude(s: store.Settings, say) -> None:
     say("3. claude is at %s" % found)
 
 
-# --------------------------------------------------------------------------- step 4: the link
+# --------------------------------------------------------------------------- step 4: the copy
 
-def _link(where: Where, say) -> bool:
-    link, target = where.bin_link, REPO / "acct"
+def _fill(folder: Path) -> None:
+    """Copy the program (the parts in COPIED, without byte code) from the running repository into `folder`."""
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
+    for name in COPIED:
+        source = REPO / name
+        if source.is_dir():
+            shutil.copytree(str(source), str(folder / name), ignore=ignore)
+        else:
+            shutil.copy2(str(source), str(folder / name))
+
+
+def _copy_program(p: Paths, say) -> bool:
+    """Step 4. Copy the program into a temporary folder beside `<home>/app`, then put it in place of the
+    previous copy as a whole (the previous copy is moved aside, the new one renamed in, the previous one
+    removed). Whatever goes wrong (an interruption too) removes the temporary folder and leaves the previous
+    copy where it was. Returns whether the new copy is in place."""
+    app = app_dir(p)
+    had_copy = app.is_dir()
+    fresh = stranded = None
+    try:
+        fresh = Path(tempfile.mkdtemp(dir=str(p.home), prefix=APP + ".", suffix=".tmp"))
+        _fill(fresh)
+        if had_copy:
+            old = fresh.with_suffix(".old")
+            os.rename(str(app), str(old))
+            try:
+                os.rename(str(fresh), str(app))
+            except BaseException:
+                try:
+                    os.rename(str(old), str(app))             # the previous copy goes back
+                except OSError:
+                    stranded = old
+                raise
+            fresh = None
+            shutil.rmtree(str(old), ignore_errors=True)
+        else:
+            os.rename(str(fresh), str(app))
+            fresh = None
+    except OSError as error:
+        if stranded is not None:
+            where_old = "the previous copy is in %s" % stranded
+        else:
+            where_old = "the previous copy stays" if had_copy else "there was no copy before"
+        say("4. the program could not be copied to %s: %s; %s" % (app, _why(error), where_old))
+        return False
+    finally:
+        if fresh is not None:
+            shutil.rmtree(str(fresh), ignore_errors=True)
+    say("4. program copied to %s" % app)
+    return True
+
+
+# --------------------------------------------------------------------------- step 5: the link
+
+def _link(p: Paths, where: Where, say) -> bool:
+    link, target = where.bin_link, app_dir(p) / "acct"
     try:
         if link.is_symlink():
             if os.readlink(str(link)) == str(target):
-                say("4. %s already points to %s" % (link, target))
+                say("5. %s already points to %s" % (link, target))
                 return True
             link.unlink()
         elif os.path.lexists(str(link)):
-            say("4. %s is a file, not a link; it was left alone (move it away and run acct install again)" % link)
+            say("5. %s is a file, not a link; it was left alone (move it away and run acct install again)" % link)
             return False
         link.parent.mkdir(parents=True, exist_ok=True)
         os.symlink(str(target), str(link))
     except OSError as error:
-        say("4. could not link %s: %s" % (link, _why(error)))
+        say("5. could not link %s: %s" % (link, _why(error)))
         return False
-    say("4. %s -> %s" % (link, target))
+    say("5. %s -> %s" % (link, target))
     return True
 
 
-# --------------------------------------------------------------------------- step 5: the status bar
+# --------------------------------------------------------------------------- step 6: the status bar
 
 Snapshot = Optional[Tuple[bytes, int]]          # a file's content and mode; None when there is no file
 
@@ -328,91 +403,151 @@ def _write_accounts_file(p: Paths, kc, now: int) -> None:
         store.write_bar_conf(p, store.bar_conf(s, st, swap.login_ends(kc, s), now))
 
 
-def _status_bar(p: Paths, kc, where: Where, run: Callable, now: int, say) -> Tuple[bool, bool]:
-    """Step 5. Returns (without a problem, carry on with the next steps)."""
+def _why_failed(done) -> List[str]:
+    """What to show of a failing status bar test: its FAILED lines; without one, the first line of its
+    errors, else the last line it printed (a missing `jq` says so only on stderr)."""
+    shown = [_clean(l) for l in (done.stdout or "").splitlines() if "FAILED" in l]
+    if shown:
+        return shown[:DETAIL_LINES]
+    for lines in ([l for l in (done.stderr or "").splitlines() if l.strip()][:1],
+                  [l for l in (done.stdout or "").splitlines() if l.strip()][-1:]):
+        if lines:
+            return [_clean(lines[0])]
+    return []
+
+
+def _install_bar(before: Dict[Path, Snapshot], wanted, where: Where, run: Callable, now: int, say) -> bool:
+    """Back up, copy and test the status bar; on a problem the earlier files are put back. True when the
+    new bar is installed and passed its test."""
+    stamp = time.strftime("%Y-%m-%d-%H%M", time.localtime(now))
     try:
-        wanted = [((REPO / "statusline" / name).read_bytes(), dst)
+        where.backups.mkdir(parents=True, exist_ok=True)
+        for dst, shot in before.items():
+            if shot is not None:
+                shutil.copy2(str(dst), str(where.backups / ("%s.%s" % (dst.name, stamp))))
+        for data, dst in wanted:
+            _put(dst, data, 0o755)
+    except OSError as error:
+        failed = _restore(before)
+        say("6. the status bar could not be installed: %s%s" % (_why(error), _not_restored(failed, where)))
+        return False
+    try:
+        done = run(["/bin/bash", str(where.statusline_test), str(where.statusline)],
+                   capture_output=True, text=True, timeout=HARNESS_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as error:
+        failed = _restore(before)
+        say("6. the status bar test could not run (%s); the earlier files are back%s"
+            % (_why(error), _not_restored(failed, where)))
+        return False
+    if done.returncode != 0:
+        failed = _restore(before)
+        say("6. the status bar test failed (exit %d); the earlier files are back%s"
+            % (done.returncode, _not_restored(failed, where)))
+        for line in _why_failed(done):
+            say("     " + line)
+        return False
+    say("6. status bar installed (earlier files, if any, are in %s)" % where.backups)
+    return True
+
+
+def _status_bar(p: Paths, kc, where: Where, run: Callable, now: int, say) -> Tuple[bool, bool]:
+    """Step 6, from the copy. Returns (without a problem, carry on with the next steps). Any interruption
+    (Ctrl-C, a signal) while the new files are in place puts the earlier ones back before it goes on, so an
+    untested bar never stays installed."""
+    try:
+        wanted = [((app_dir(p) / "statusline" / name).read_bytes(), dst)
                   for name, dst in (("statusline.sh", where.statusline), ("statusline-test.sh", where.statusline_test))]
         before = {dst: _snapshot(dst) for _, dst in wanted}
     except OSError as error:
-        say("5. the status bar files cannot be read: %s" % _why(error))
+        say("6. the status bar files cannot be read: %s" % _why(error))
+        _not_run(6, say)
         return False, False
     if all(before[dst] is not None and before[dst][0] == data for data, dst in wanted):
-        say("5. status bar already up to date")
+        say("6. status bar already up to date")
     else:
-        stamp = time.strftime("%Y-%m-%d-%H%M", time.localtime(now))
         try:
-            where.backups.mkdir(parents=True, exist_ok=True)
-            for dst, shot in before.items():
-                if shot is not None:
-                    shutil.copy2(str(dst), str(where.backups / ("%s.%s" % (dst.name, stamp))))
-            for data, dst in wanted:
-                _put(dst, data, 0o755)
-        except OSError as error:
-            failed = _restore(before)
-            say("5. the status bar could not be installed: %s%s" % (_why(error), _not_restored(failed, where)))
+            installed = _install_bar(before, wanted, where, run, now, say)
+        except BaseException:
+            _restore(before)
+            raise
+        if not installed:
+            _not_run(6, say)
             return False, False
-        try:
-            done = run(["/bin/bash", str(where.statusline_test), str(where.statusline)],
-                       capture_output=True, text=True, timeout=HARNESS_TIMEOUT)
-        except (OSError, subprocess.SubprocessError) as error:
-            failed = _restore(before)
-            say("5. the status bar test could not run (%s); the earlier files are back%s"
-                % (_why(error), _not_restored(failed, where)))
-            return False, False
-        if done.returncode != 0:
-            failed = _restore(before)
-            say("5. the status bar test failed (exit %d); the earlier files are back%s"
-                % (done.returncode, _not_restored(failed, where)))
-            shown = [_clean(l) for l in (done.stdout or "").splitlines() if "FAILED" in l]
-            for line in shown[:DETAIL_LINES]:
-                say("     " + line)
-            return False, False
-        say("5. status bar installed (earlier files, if any, are in %s)" % where.backups)
+    ok = True
     try:
         _write_accounts_file(p, kc, now)
     except OSError as error:
         say("     the accounts file of the status bar could not be written: %s" % _why(error))
-        return False, True
-    return True, True
+        ok = False
+    if _refresh_too_slow(p):
+        say("     " + REFRESH_NOTE)
+    return ok, True
+
+
+def _refresh_too_slow(p: Paths) -> bool:
+    """Whether Claude Code's settings.json says the status line is refreshed less often than every
+    REFRESH_LIMIT seconds (or not on a timer at all). Only read, never written; a file that is missing or
+    cannot be read says nothing."""
+    try:
+        data = json.loads((p.claude_dir / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    line = data.get("statusLine")
+    interval = line.get("refreshInterval") if isinstance(line, dict) else None
+    if isinstance(interval, bool) or not isinstance(interval, (int, float)):
+        return True
+    return interval > REFRESH_LIMIT
 
 
 def _not_restored(failed: List[str], where: Where) -> str:
     return "; could not put back %s (copies are in %s)" % (", ".join(failed), where.backups) if failed else ""
 
 
-# --------------------------------------------------------------------------- step 6: the skills
+# --------------------------------------------------------------------------- step 7: the skills
 
-def _skills(where: Where, say) -> bool:
+def _skills(p: Paths, where: Where, say) -> bool:
     try:
         where.skills_dir.mkdir(parents=True, exist_ok=True)
         for name in SKILLS:
-            shutil.copytree(str(REPO / "skills" / name), str(where.skills_dir / name), dirs_exist_ok=True)
+            shutil.copytree(str(app_dir(p) / "skills" / name), str(where.skills_dir / name), dirs_exist_ok=True)
     except OSError as error:
-        say("6. the skills could not be copied to %s: %s" % (where.skills_dir, _why(error)))
+        say("7. the skills could not be copied to %s: %s" % (where.skills_dir, _why(error)))
         return False
-    say("6. skills %s copied to %s" % (" and ".join(SKILLS), where.skills_dir))
+    say("7. skills %s copied to %s" % (" and ".join(SKILLS), where.skills_dir))
     return True
 
 
-# --------------------------------------------------------------------------- step 7: the launch agent
+# --------------------------------------------------------------------------- step 8: the launch agent
+
+def _agent_path(claude_bin: str) -> str:
+    """The agent's PATH: the system folders first, then the folder of `claude_bin` and the folder of the
+    program that link points to, each once and only when `claude_bin` is an absolute path."""
+    entries = AGENT_PATH.split(":")
+    if os.path.isabs(claude_bin):
+        for folder in (os.path.dirname(claude_bin), os.path.dirname(os.path.realpath(claude_bin))):
+            if folder not in entries:
+                entries.append(folder)
+    return ":".join(entries)
+
 
 def agent_plist(p: Paths, claude_bin: str) -> dict:
-    """The launch agent: runs `acct watch`, restarts it when it ends, and gives it the PATH that `claude`
-    (a node script) needs. Its own output goes to a file the watcher does not use for its log."""
-    path = AGENT_PATH
-    if os.path.isabs(claude_bin):
-        path = os.path.dirname(claude_bin) + ":" + path
+    """The launch agent: runs the copy's `acct watch`, restarts it when it ends, and gives it a PATH with
+    the folders of `claude` (a native program behind a link in the node folder, so both the folder of the
+    link and the folder of the program). Its own output goes to a file the watcher does not use for its
+    log; the umask makes launchd create that file private."""
     log = str(p.home / WATCHER_LOG)
     return {
         "Label": AGENT_LABEL,
-        "ProgramArguments": ["/usr/bin/python3", "-I", str(REPO / "acct"), "watch"],
+        "ProgramArguments": ["/usr/bin/python3", "-I", str(app_dir(p) / "acct"), "watch"],
         "RunAtLoad": True,
         "KeepAlive": True,
         "ExitTimeOut": 90,               # a tick in the middle of a swap must not be killed
         "ThrottleInterval": 10,
         "ProcessType": "Background",
-        "EnvironmentVariables": {"PATH": path},
+        "Umask": AGENT_UMASK,
+        "EnvironmentVariables": {"PATH": _agent_path(claude_bin)},
         "StandardOutPath": log,
         "StandardErrorPath": log,
     }
@@ -423,18 +558,18 @@ def _agent(p: Paths, where: Where, claude_bin: str, run: Callable, sleep: Callab
     try:
         _put(plist, plistlib.dumps(agent_plist(p, claude_bin)), 0o644)
     except OSError as error:
-        say("7. the launch agent file %s could not be written: %s" % (plist, _why(error)))
+        say("8. the launch agent file %s could not be written: %s" % (plist, _why(error)))
         return False
     domain = "gui/%d" % os.getuid()
     _launchctl(run, ["bootout", "%s/%s" % (domain, AGENT_LABEL)])          # fails when it was not loaded: fine
     for attempt in range(BOOTSTRAP_TRIES):
         code, said = _launchctl(run, ["bootstrap", domain, str(plist)])
         if code == 0:
-            say("7. launch agent %s loaded; it runs the watcher" % AGENT_LABEL)
+            say("8. launch agent %s loaded; it runs the watcher" % AGENT_LABEL)
             return True
         if attempt + 1 < BOOTSTRAP_TRIES:
             sleep(BOOTSTRAP_WAIT)
-    say("7. launch agent could not be loaded: %s" % (said or "launchctl exit %d" % code))
+    say("8. launch agent could not be loaded: %s" % (said or "launchctl exit %d" % code))
     return False
 
 
@@ -442,7 +577,7 @@ def _agent(p: Paths, where: Where, claude_bin: str, run: Callable, sleep: Callab
 
 def install(p: Paths, kc, where: Where, out, *, run: Callable = subprocess.run,
             now: Optional[Callable[[], float]] = None, sleep: Callable = time.sleep) -> int:
-    """Run the seven steps and print one line for each on `out`. Returns 0, or 1 when a step had a problem.
+    """Run the eight steps and print one line for each on `out`. Returns 0, or 1 when a step had a problem.
     `run` starts every process (`launchctl`, the status bar test), `now` is the clock, `sleep` the wait
     between two tries of `launchctl bootstrap`."""
     def say(text: str) -> None:
@@ -467,45 +602,90 @@ def install(p: Paths, kc, where: Where, out, *, run: Callable = subprocess.run,
             store.save_state(p, st)
         claude_bin = s.claude_bin
 
-    ok = _link(where, say) and ok
-    bar_ok, carry_on = _status_bar(p, kc, where, run, clock, say)
-    ok = bar_ok and ok
-    if carry_on:
-        ok = _skills(where, say) and ok
-        ok = _agent(p, where, claude_bin, run, sleep, say) and ok
+    if _copy_program(p, say):
+        ok = _link(p, where, say) and ok
+        bar_ok, carry_on = _status_bar(p, kc, where, run, clock, say)
+        ok = bar_ok and ok
+        if carry_on:
+            ok = _skills(p, where, say) and ok
+            ok = _agent(p, where, claude_bin, run, sleep, say) and ok
+    else:
+        _not_run(4, say)
+        ok = False
     if first:
         say('automatic switching is OFF: turn it on with "acct auto on"')
     return 0 if ok else 1
 
 
-def _is_ours(link: Path) -> bool:
-    """Whether `link` is a symlink that points into this repository."""
-    if not link.is_symlink():
-        return False
+def _points_into(link: Path, folder: Path) -> bool:
     target = Path(os.path.normpath(os.path.join(os.path.dirname(str(link)), os.readlink(str(link)))))
-    return target == REPO or REPO in target.parents
+    return target == folder or folder in target.parents
+
+
+def _is_ours(p: Paths, link: Path) -> bool:
+    """Whether `link` is a symlink into the installed copy, or into this repository (what installs before
+    the copy made)."""
+    return link.is_symlink() and (_points_into(link, app_dir(p)) or _points_into(link, REPO))
+
+
+def _remove_skill(folder: Path, own: Path) -> str:
+    """Remove from `folder` only the files the program's own skill folder `own` has, then the folders
+    that are empty after that (the skill folder too). Returns the line to print. Raises OSError."""
+    if folder.is_symlink():
+        folder.unlink()
+        return "removed %s" % folder
+    files = sorted(f.relative_to(own) for f in own.rglob("*") if f.is_file()) if own.is_dir() else []
+    for relative in files:
+        target = folder / relative
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+    for relative in sorted({r.parent for r in files} - {Path(".")}, key=lambda r: len(r.parts), reverse=True):
+        with contextlib.suppress(OSError):
+            (folder / relative).rmdir()                          # only when empty
+    if any(folder.iterdir()):
+        return "removed the files of the tool from %s; the other files stay" % folder
+    folder.rmdir()
+    return "removed %s" % folder
+
+
+def _accounts_only(p: Paths, say) -> bool:
+    """Rewrite the status bar's accounts file with the account lines alone: once the watcher is gone no
+    mark or note would ever be brought up to date. A missing file stays missing."""
+    if not p.bar_conf.exists():
+        return True
+    try:
+        with store.locked(p):
+            store.write_bar_conf(p, store.bar_conf_plain(store.load_settings(p)))
+    except store.StoreBusy:
+        say("could not rewrite the status bar's accounts file: another acct command or the watcher is busy")
+        return False
+    except (OSError, ValueError) as error:
+        say("could not rewrite the status bar's accounts file: %s" % _why(error))
+        return False
+    say("the status bar's accounts file now lists the accounts without marks")
+    return True
 
 
 def uninstall(p: Paths, where: Where, out, *, run: Callable = subprocess.run) -> int:
-    """Boot the launch agent out and remove it, the `acct` link (only a link into this repository) and the two
-    skills. Parked logins and settings stay: this takes no keychain. Returns 0, or 1 when something could
-    not be removed."""
+    """Boot the launch agent out and remove it, the `acct` link (only a link into the copy or this
+    repository), the files of the two skills, and the copy of the program; then rewrite the status bar's
+    accounts file without marks. Parked logins and settings stay: this takes no keychain. Returns 0, or 1
+    when something could not be removed."""
     def say(text: str) -> None:
         print(text, file=out)
 
     ok = True
     _launchctl(run, ["bootout", "gui/%d/%s" % (os.getuid(), AGENT_LABEL)])      # fails when it was not loaded: fine
-    say("launch agent stopped, if it was loaded")
     plist = where.launch_agents / (AGENT_LABEL + ".plist")
     try:
         if plist.exists():
             plist.unlink()
-            say("removed %s" % plist)
+            say("launch agent removed")
     except OSError as error:
         ok = False
         say("could not remove %s: %s" % (plist, _why(error)))
     try:
-        if _is_ours(where.bin_link):
+        if _is_ours(p, where.bin_link):
             where.bin_link.unlink()
             say("removed %s" % where.bin_link)
         elif os.path.lexists(str(where.bin_link)):
@@ -515,17 +695,22 @@ def uninstall(p: Paths, where: Where, out, *, run: Callable = subprocess.run) ->
         say("could not remove %s: %s" % (where.bin_link, _why(error)))
     for name in SKILLS:
         folder = where.skills_dir / name
+        if not (folder.is_symlink() or folder.exists()):
+            continue
         try:
-            if folder.is_symlink():
-                folder.unlink()
-            elif folder.exists():
-                shutil.rmtree(str(folder))
-            else:
-                continue
-            say("removed %s" % folder)
+            say(_remove_skill(folder, REPO / "skills" / name))
         except OSError as error:
             ok = False
             say("could not remove %s: %s" % (folder, _why(error)))
+    app = app_dir(p)
+    try:
+        if app.is_dir() and not app.is_symlink():
+            shutil.rmtree(str(app))
+            say("removed %s" % app)
+    except OSError as error:
+        ok = False
+        say("could not remove %s: %s" % (app, _why(error)))
+    ok = _accounts_only(p, say) and ok
     say("the status bar was not restored: the new one works without the tool")
     say("parked logins and settings are kept in the Keychain (service %s) and %s" % (PARK_SERVICE, p.home))
     return 0 if ok else 1

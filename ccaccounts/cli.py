@@ -547,8 +547,10 @@ COMMANDS: Dict[str, Command] = {
     "usage": Command(_usage, "usage", "the status and the last five switches"),
     "watch": Command(_watch, "watch", "run the watcher (what the launch agent runs)"),
     "tick": Command(_tick, "tick", "run one round of the watcher and print what it did"),
-    "install": Command(_install, "install", "set up the watcher, status bar, skills and acct link on this Mac"),
-    "uninstall": Command(_uninstall, "uninstall", "remove the watcher, skills and acct link (logins stay parked)"),
+    "install": Command(_install, "install", "copy the program to the home folder and set up the watcher, status "
+                                            "bar, skills and acct link from that copy"),
+    "uninstall": Command(_uninstall, "uninstall", "remove the watcher, skills, acct link and the copy (logins stay "
+                                                  "parked)"),
     "help": Command(_help, "help", "this list"),
 }
 

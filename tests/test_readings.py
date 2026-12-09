@@ -179,6 +179,15 @@ class StallTests(ReadingsTestCase):
         s = Session("s1", "surf-1", STALLED, 0, NOW)
         self.assertEqual(readings.find_stalls([s], 1796836201), [])
 
+    def test_stall_whose_reset_passed_is_kept_with_include_passed(self):
+        s = self.session(STALLED)
+        self.assertEqual(readings.find_stalls([s], 1796836201, include_passed=True), [
+            Stall("s1", "surf-1", STALLED, 1796829878, 1796836200, "five_hour", False),
+        ])
+        self.assertEqual(readings.find_stalls([s], 1796830000, include_passed=True),
+                         readings.find_stalls([s], 1796830000))
+        self.assertEqual(readings.find_stalls([self.session(OK)], 1796836201, include_passed=True), [])
+
     def test_stall_whose_reset_is_exactly_now_is_dropped(self):
         s = Session("s1", "surf-1", STALLED, 0, NOW)
         self.assertEqual(readings.find_stalls([s], 1796836200), [])

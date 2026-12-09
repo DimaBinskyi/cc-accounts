@@ -270,12 +270,13 @@ def _stall_of(session: Session) -> Optional[Stall]:
     )
 
 
-def find_stalls(sessions: List[Session], now: int) -> List[Stall]:
-    """Sessions whose last answer is a rate-limit error that has not lifted yet."""
+def find_stalls(sessions: List[Session], now: int, *, include_passed: bool = False) -> List[Stall]:
+    """Sessions whose last answer is a rate-limit error that has not lifted yet. With
+    `include_passed`, also those whose reset time has passed: the session still waits."""
     stalls = []
     for session in sessions:
         stall = _stall_of(session)
-        if stall is not None and (stall.resets_at == 0 or stall.resets_at > now):
+        if stall is not None and (include_passed or stall.resets_at == 0 or stall.resets_at > now):
             stalls.append(stall)
     return stalls
 

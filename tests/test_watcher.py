@@ -1,0 +1,1156 @@
+import fcntl
+import io
+import json
+import os
+import shutil
+import signal
+import stat
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from ccaccounts import store, swap, watcher
+from ccaccounts.keychain import FakeKeychain, KeychainError
+from ccaccounts.paths import LIVE_SERVICE, PARK_SERVICE, Paths
+from ccaccounts.readings import Limits, Stall
+from ccaccounts.store import Account, Settings, State
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+NOW = 1796830000            # just after the fixture's stall, before its reset
+STALL_AT = 1796829878       # the fixture's limit stop (2026-12-09T15:24:38Z)
+RESET = 1796836200          # the fixture's resetsAt
+WEEK = 1797300000
+DAY = 86400
+USER = "tester"
+SECRET = "tok-secret-"      # every token value below contains this; it must never leave the keychain
+KZ, PERS, NEW = "uuid-kz-0001", "uuid-pers-0002", "uuid-new-0003"
+LIVE = (LIVE_SERVICE, USER)
+VERSION = "2.1.337"
+SURF_A = "aaaaaaaa-0000-4000-8000-000000000001"
+SURF_B = "bbbbbbbb-0000-4000-8000-000000000002"
+
+
+def _screen(name):
+    return (FIXTURES / ("screen_%s.txt" % name)).read_text(encoding="utf-8")
+
+
+IDLE, WORKING, MENU = _screen("idle"), _screen("working"), _screen("menu")
+
+
+def with_input(screen, text):
+    """The screen with its last `❯` line holding `text`."""
+    lines = screen.split("\n")
+    last = max(i for i, line in enumerate(lines) if line.startswith("❯"))
+    lines[last] = "❯ " + text
+    return "\n".join(lines)
+
+
+def login(uuid, tag, ends=NOW + 30 * DAY):
+    return {
+        "accessToken": SECRET + "access-" + tag,
+        "refreshToken": SECRET + "refresh-" + tag,
+        "expiresAt": (NOW + 8 * 3600) * 1000,
+        "refreshTokenExpiresAt": ends * 1000,
+        "accountUuid": uuid,
+        "subscriptionType": "max",
+    }
+
+
+def identity(uuid, email):
+    return {"accountUuid": uuid, "emailAddress": email, "organizationName": "Org"}
+
+
+KZ_ID = identity(KZ, "kz@example.com")
+PERS_ID = identity(PERS, "pers@example.com")
+NEW_ID = identity(NEW, "new@example.com")
+
+
+def iso(epoch):
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(epoch))
+
+
+def stall_line(at, resets_at=RESET):
+    line = {"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "timestamp": iso(at),
+            "message": {"content": [{"type": "text", "text": "You've hit your limit"}]}}
+    if resets_at is not None:
+        line["quotaLimits"] = {"status": "rejected", "resetsAt": resets_at, "rateLimitType": "five_hour",
+                               "isUsingOverage": False}
+    return line
+
+
+def answer_line(at):
+    return {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}, "timestamp": iso(at)}
+
+
+def user_line(at, text="continue"):
+    return {"type": "user", "message": {"role": "user", "content": text}, "timestamp": iso(at)}
+
+
+def hhmm(epoch):
+    return time.strftime("%H:%M", time.localtime(epoch))
+
+
+class Keychain(FakeKeychain):
+    """FakeKeychain that keeps a list of reads and writes; `before_read(service, account)` may raise."""
+
+    def __init__(self):
+        super().__init__()
+        self.before_read = None
+        self.reads, self.writes = [], []
+
+    def read(self, service, account):
+        self.reads.append((service, account))
+        if self.before_read:
+            self.before_read(service, account)
+        return super().read(service, account)
+
+    def write(self, service, account, obj):
+        self.writes.append((service, account))
+        super().write(service, account, obj)
+
+
+class FakeCmux:
+    """Stands in for panes.Cmux and records every call. Each added surface is a Claude pane with an
+    input line; Enter submits it. `broken` makes every call fail the way the real Cmux fails when
+    the binary is missing: an empty screen and False."""
+
+    def __init__(self, broken=False):
+        self.broken = broken
+        self.calls = []
+        self.panes = {}
+
+    def add_pane(self, surface, text="", working=False, menu=False):
+        self.panes[surface] = {"input": text, "working": working, "menu": menu}
+
+    def _pane(self, surface):
+        return None if self.broken else self.panes.get(surface)
+
+    def screen(self, surface, lines=40):
+        self.calls.append(("screen", surface))
+        pane = self._pane(surface)
+        if pane is None:
+            return ""
+        if pane["menu"]:
+            return MENU
+        return with_input(WORKING if pane["working"] else IDLE, pane["input"])
+
+    def send_text(self, surface, text):
+        self.calls.append(("text", surface, text))
+        pane = self._pane(surface)
+        if pane is None:
+            return False
+        pane["input"] += text
+        return True
+
+    def send_key(self, surface, key):
+        self.calls.append(("key", surface, key))
+        pane = self._pane(surface)
+        if pane is None:
+            return False
+        if key == "enter":
+            pane["input"] = ""
+        return True
+
+    def notify(self, title, body):
+        self.calls.append(("notify", title, body))
+        return not self.broken
+
+    def notes(self):
+        return [c[2] for c in self.calls if c[0] == "notify"]
+
+    def pane_calls(self):
+        return [c for c in self.calls if c[0] != "notify"]
+
+    def entered(self):
+        """Surfaces that got an Enter."""
+        return [c[1] for c in self.calls if c[0] == "key" and c[2] == "enter"]
+
+
+class WatcherTestCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        env = {
+            "HOME": str(self.tmp / "h"),
+            "USER": USER,
+            "CC_ACCOUNTS_HOME": str(self.tmp / "home"),
+            "STATUSLINE_STATE_DIR": str(self.tmp / "bar"),
+            "STATUSLINE_ACCOUNTS_CONF": str(self.tmp / "bar" / "accounts.conf"),
+            "CC_ACCOUNTS_CLAUDE_JSON": str(self.tmp / "cj" / "claude.json"),
+            "CC_ACCOUNTS_CLAUDE_DIR": str(self.tmp / "claude"),
+        }
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        watcher._damaged_notified_at = None
+        self.addCleanup(setattr, watcher, "_damaged_notified_at", None)
+        self.p = Paths.from_env()
+        self.p.claude_dir.mkdir(parents=True)
+        self.p.claude_json.parent.mkdir(parents=True)
+        (self.tmp / "t").mkdir()
+
+        self.kc = Keychain()
+        self.park("kz", login(KZ, "kz"), KZ_ID)
+        self.park("pers", login(PERS, "pers"), PERS_ID)
+        self.kc.items[LIVE] = {"claudeAiOauth": login(KZ, "kz")}
+        self.write_claude_json({"oauthAccount": KZ_ID})
+        store.save_settings(self.p, Settings(accounts=[
+            Account("kz", "kz@example.com", KZ, "Team"),
+            Account("pers", "pers@example.com", PERS, "Max"),
+        ]))
+        store.save_state(self.p, State(active="kz", verified_version=VERSION))
+        self.write_acct("kz@example.com", 50, RESET, 20, WEEK)
+        self.write_acct("pers@example.com", 10, RESET + 3000, 5, WEEK + 3000)
+
+        self.cmux = FakeCmux()
+        self.version = VERSION
+        self.version_calls = 0
+        self.sleeps = []
+
+    # --- the world ---------------------------------------------------------------------
+
+    def park(self, name, the_login, the_identity):
+        self.kc.items[(PARK_SERVICE, the_login["accountUuid"])] = {
+            "claudeAiOauth": the_login, "oauthAccount": the_identity, "parkedAt": "2026-12-01 10:00:00"}
+
+    def sign_in(self, name):
+        """Make `name` the signed-in account everywhere: live item, identity and state."""
+        uuid, ident = {"kz": (KZ, KZ_ID), "pers": (PERS, PERS_ID)}[name]
+        self.kc.items[LIVE] = {"claudeAiOauth": login(uuid, name)}
+        self.write_claude_json({"oauthAccount": ident})
+        self.edit_state(lambda st: setattr(st, "active", name))
+
+    def write_claude_json(self, data):
+        self.p.claude_json.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def claude_json(self):
+        return json.loads(self.p.claude_json.read_text(encoding="utf-8"))
+
+    def write_acct(self, email, p5, t5, p7, t7):
+        path = self.p.bar_dir / "acct" / email
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("%s %s %s %s\n" % (p5, t5, p7, t7))
+
+    def add_session(self, sid, lines, surface=SURF_A, seen=NOW, cache=0):
+        transcript = self.tmp / "t" / (sid + ".jsonl")
+        transcript.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        sess = self.p.bar_dir / "sess" / sid
+        sess.parent.mkdir(parents=True, exist_ok=True)
+        sess.write_text("%s\t%d\t%d\t%s\n45 1796850000 8 1797000000\n" % (surface, cache, seen, transcript))
+        return str(transcript)
+
+    def add_stalled(self, sid="s1", surface=SURF_A, seen=NOW):
+        """A session stopped at the fixture's limit (at STALL_AT, resets RESET)."""
+        transcript = self.add_session(sid, [], surface=surface, seen=seen)
+        shutil.copy(str(FIXTURES / "transcript_stalled.jsonl"), transcript)
+        return transcript
+
+    def append(self, transcript, *lines):
+        with open(transcript, "a") as f:
+            for line in lines:
+                f.write(json.dumps(line) + "\n")
+
+    def edit_settings(self, change):
+        s = store.load_settings(self.p)
+        change(s)
+        store.save_settings(self.p, s)
+
+    def edit_state(self, change):
+        st = store.load_state(self.p)
+        change(st)
+        store.save_state(self.p, st)
+
+    def settings(self):
+        return store.load_settings(self.p)
+
+    def state(self):
+        return store.load_state(self.p)
+
+    def paused(self, name):
+        return store.account(self.settings(), name).paused
+
+    def live_uuid(self):
+        return self.kc.items[LIVE]["claudeAiOauth"]["accountUuid"]
+
+    def switch_log(self):
+        return list(reversed(store.last_switches(self.p, 100)))
+
+    def switches(self):
+        return [e for e in self.switch_log() if "cost_of" not in e]
+
+    # --- driving -----------------------------------------------------------------------
+
+    def claude_version(self):
+        self.version_calls += 1
+        if isinstance(self.version, Exception):
+            raise self.version
+        return self.version
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+
+    def tick(self, now=NOW, cmux=None):
+        return watcher.tick(self.p, self.kc, cmux or self.cmux, now, self.claude_version, sleep=self.sleep)
+
+    def assertNoTokens(self, text):
+        self.assertNotIn(SECRET, text, "a token value reached the output")
+
+
+# ------------------------------------------------------------------------------- attribution
+
+class AttributionTests(WatcherTestCase):
+    def setUp(self):
+        super().setUp()
+        self.s = self.settings()
+        self.st = State(active="pers", last_switch={"at": NOW - 10, "from": "kz", "to": "pers", "reason": "wall"})
+        self.limits = {"kz": Limits(100, RESET, 40, WEEK), "pers": Limits(5, RESET + 3000, 3, WEEK + 3000)}
+
+    def owner(self, at, resets_at):
+        return watcher.stall_owner(Stall("s", SURF_A, "/t", at, resets_at, "five_hour", False),
+                                   self.s, self.st, self.limits)
+
+    def test_rule_1_reset_on_record_of_one_account(self):
+        self.assertEqual(self.owner(NOW - 5, RESET), "kz")           # after the switch, still the old account
+        self.assertEqual(self.owner(NOW - 5, WEEK), "kz")            # its week reset counts too
+        self.assertEqual(self.owner(NOW - 100, RESET + 3000), "pers")
+
+    def test_rule_1_needs_exactly_one_account_then_rule_2_decides(self):
+        self.limits["pers"] = Limits(5, RESET, 3, WEEK + 3000)       # both have the same 5-hour reset
+        self.st.out_until = {"kz": RESET}
+        self.assertEqual(self.owner(NOW - 5, RESET), "kz")
+
+    def test_rule_2_out_until_of_one_account(self):
+        self.limits = {"kz": Limits(None, 0, None, 0), "pers": Limits(None, 0, None, 0)}
+        self.st.out_until = {"kz": RESET + 77}
+        self.assertEqual(self.owner(NOW - 5, RESET + 77), "kz")
+        self.st.out_until = {"kz": RESET + 77, "pers": RESET + 77}   # not exactly one: by time
+        self.assertEqual(self.owner(NOW - 5, RESET + 77), "pers")
+        self.assertIsNone(self.owner(NOW - 50, RESET + 77))
+
+    def test_rule_3_at_or_after_the_last_switch_is_the_active_account(self):
+        self.assertEqual(self.owner(NOW - 10, RESET + 1), "pers")
+        self.assertEqual(self.owner(NOW - 10, 0), "pers")
+        self.st.last_switch = None                                   # never switched: always the active one
+        self.assertEqual(self.owner(1, 0), "pers")
+
+    def test_rule_4_before_the_last_switch_is_nobody(self):
+        self.assertIsNone(self.owner(NOW - 11, RESET + 1))
+        self.assertIsNone(self.owner(NOW - 11, 0))
+        self.assertIsNone(self.owner(0, 0))
+
+
+class SnapshotTests(WatcherTestCase):
+    def test_snapshot_reads_numbers_flags_and_returns_the_active_accounts_walls(self):
+        self.edit_settings(lambda s: setattr(store.account(s, "pers"), "paused", "manual"))
+        self.edit_state(lambda st: (st.out_until.update({"pers": NOW + 100}), st.relogin.append("kz"),
+                                    setattr(st, "last_switch", {"at": STALL_AT - 10, "to": "kz"}),
+                                    setattr(st, "last_auto_switch_at", NOW - 50), setattr(st, "hold_back", True)))
+        (self.p.bar_dir / "acct" / "kz@example.com").unlink()              # unknown numbers read as 0
+        self.add_session("mine", [stall_line(STALL_AT, RESET + 1)], cache=NOW + 300)
+        self.add_session("old", [stall_line(STALL_AT - 100, RESET + 2)], surface=SURF_B)
+        self.add_session("lifted", [stall_line(STALL_AT, NOW - 10)], surface=SURF_B)
+        self.write_claude_json({"oauthAccount": KZ_ID, "cachedExtraUsageDisabledReason": None})
+        s, st = self.settings(), self.state()
+
+        snap, stalls = watcher.snapshot(self.p, self.kc, s, st, NOW)
+
+        self.assertEqual([(v.name, v.eligible, v.out_until, v.p5, v.p7) for v in snap.accounts],
+                         [("kz", False, 0, 0, 0), ("pers", False, NOW + 100, 10, 5)])
+        self.assertEqual((snap.now, snap.active, snap.auto, snap.lock, snap.hold_back, snap.last_auto_switch_at),
+                         (NOW, "kz", True, None, True, NOW - 50))
+        self.assertTrue(snap.active_stalled)
+        self.assertTrue(snap.active_can_spend)
+        self.assertTrue(snap.any_warm_cache)
+        self.assertEqual([x.session_id for x in stalls], ["mine"])
+        self.assertEqual(self.kc.reads, [])
+
+    def test_snapshot_quiet_world(self):
+        self.add_session("ok", [answer_line(NOW - 5)], cache=NOW)       # cache ending now is not warm
+        snap, stalls = watcher.snapshot(self.p, self.kc, self.settings(), self.state(), NOW)
+        self.assertEqual((snap.active_stalled, snap.active_can_spend, snap.any_warm_cache, stalls),
+                         (False, False, False, []))
+
+
+# ------------------------------------------------------------------------------- switching and continuing
+
+class SwitchTests(WatcherTestCase):
+    def test_early_move_switches_without_typing(self):
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)
+        self.add_session("busy", [answer_line(NOW - 3)])
+        self.cmux.add_pane(SURF_A)
+        lines = self.tick(NOW)
+        self.assertEqual(self.live_uuid(), PERS)
+        st = self.state()
+        self.assertEqual((st.active, st.last_switch["reason"], st.continue_queue), ("pers", "early-5h", []))
+        self.assertIn("switched from kz to pers (early-5h)", lines)
+        for later in (NOW + 35, NOW + 80, NOW + 200):
+            self.tick(later)
+        self.assertEqual(self.cmux.pane_calls(), [])
+        self.assertEqual(self.cmux.notes(), [])
+        self.assertNoTokens("\n".join(lines))
+
+    def test_wall_switch_queues_continue_after_35s(self):
+        transcript = self.add_stalled("s1")
+        self.tick(NOW)
+        self.assertEqual(self.live_uuid(), PERS)
+        st = self.state()
+        self.assertEqual(st.last_switch["reason"], "wall")
+        self.assertEqual(st.continue_queue, [{"surface": SURF_A, "transcript": transcript, "session_id": "s1",
+                                              "at": STALL_AT, "due": NOW + 35, "tries": 0}])
+        self.assertEqual(st.notified["cont:s1:%d" % STALL_AT], NOW)
+        self.assertEqual(self.cmux.pane_calls(), [])
+
+    def test_continue_is_typed_only_when_due(self):
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)
+        self.tick(NOW + 34)
+        self.assertEqual(self.cmux.pane_calls(), [])
+        lines = self.tick(NOW + 35)
+        self.assertEqual([c for c in self.cmux.pane_calls() if c[0] != "screen"],
+                         [("text", SURF_A, "continue"), ("key", SURF_A, "enter")])
+        (entry,) = self.state().continue_queue
+        self.assertEqual((entry["tries"], entry["due"]), (1, NOW + 80))
+        self.assertIn("typed continue into session s1 (try 1)", lines)
+
+    def test_resumed_pane_is_dropped_from_queue(self):
+        transcript = self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)
+        self.tick(NOW + 35)
+        self.append(transcript, user_line(NOW + 36), answer_line(NOW + 40))
+        self.tick(NOW + 80)
+        self.assertEqual(self.state().continue_queue, [])
+        self.assertEqual(self.cmux.entered(), [SURF_A])
+        self.assertEqual(self.cmux.notes(), [])
+
+    def test_resumed_before_the_first_try_nothing_is_typed(self):
+        transcript = self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)
+        self.append(transcript, user_line(NOW + 20), answer_line(NOW + 25))
+        self.tick(NOW + 35)
+        self.assertEqual((self.state().continue_queue, self.cmux.pane_calls()), ([], []))
+
+    def test_second_try_then_notification(self):
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)
+        self.tick(NOW + 35)
+        self.tick(NOW + 80)
+        self.assertEqual(self.cmux.entered(), [SURF_A, SURF_A])
+        self.assertEqual(self.state().continue_queue[0]["tries"], 2)
+        self.tick(NOW + 125)
+        self.assertEqual(self.cmux.notes(), ["A pane did not continue after two tries"])
+        self.assertEqual(self.state().continue_queue, [])
+        for later in (NOW + 200, NOW + 400, NOW + 1000):            # queued at most once
+            self.tick(later)
+        self.assertEqual(self.cmux.entered(), [SURF_A, SURF_A])
+        self.assertEqual(len(self.cmux.notes()), 1)
+
+    def test_session_no_longer_stalled_is_dropped_without_typing(self):
+        transcript = self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)
+        other_error = {"type": "assistant", "isApiErrorMessage": True, "error": "server_error",
+                       "timestamp": iso(NOW + 10)}
+        self.append(transcript, user_line(NOW + 9, "go"), other_error)    # not answered, but not a limit stop
+        self.tick(NOW + 35)
+        self.assertEqual((self.state().continue_queue, self.cmux.pane_calls()), ([], []))
+
+    def test_a_newer_stall_of_the_same_session_does_not_count_for_the_queued_one(self):
+        transcript = self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.edit_state(lambda st: st.continue_queue.append(
+            {"surface": SURF_A, "transcript": transcript, "session_id": "s1", "at": STALL_AT - 500,
+             "due": NOW, "tries": 1}))
+        self.edit_state(lambda st: st.notified.update({"cont:s1:%d" % STALL_AT: NOW, "cont:s1:%d" % (STALL_AT - 500): NOW}))
+        self.sign_in("pers")
+        self.edit_state(lambda st: setattr(st, "last_switch", {"at": NOW - 100, "to": "pers"}))
+        self.tick(NOW)
+        self.assertEqual((self.state().continue_queue, self.cmux.pane_calls()), ([], []))
+
+    def test_session_gone_from_the_bar_is_dropped_without_typing(self):
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)
+        (self.p.bar_dir / "sess" / "s1").unlink()
+        self.tick(NOW + 35)
+        self.assertEqual((self.state().continue_queue, self.cmux.pane_calls()), ([], []))
+
+    def test_menu_that_stays_open_drops_and_notifies(self):
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A, menu=True)
+        self.tick(NOW)
+        self.tick(NOW + 35)
+        self.assertEqual(self.cmux.notes(), ["Could not continue a pane: the limit menu did not close"])
+        self.assertNotIn(("key", SURF_A, "enter"), self.cmux.calls)
+        self.assertEqual(self.state().continue_queue, [])
+        self.tick(NOW + 100)
+        self.assertEqual(len(self.cmux.notes()), 1)
+
+    def test_text_in_the_input_line_is_never_typed_over(self):
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A, text="half a sentence")
+        self.tick(NOW)
+        self.tick(NOW + 35)
+        self.assertEqual([c for c in self.cmux.pane_calls() if c[0] != "screen"], [])
+        self.assertEqual(self.cmux.notes(), ["Could not continue a pane: its input line is not empty"])
+        self.assertEqual(self.state().continue_queue, [])
+
+    def test_gone_pane_drops_and_notifies(self):
+        self.add_stalled("s1")
+        self.tick(NOW)
+        self.tick(NOW + 35)                                          # the fake knows no such pane
+        self.assertEqual(self.cmux.notes(), ["Could not continue a pane: the pane is gone or cmux failed"])
+        self.assertEqual(self.state().continue_queue, [])
+
+    def test_working_pane_is_looked_at_again_in_15s(self):
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A, working=True)
+        self.tick(NOW)
+        self.tick(NOW + 35)
+        (entry,) = self.state().continue_queue
+        self.assertEqual((entry["tries"], entry["due"]), (0, NOW + 50))
+        self.assertEqual(self.cmux.entered(), [])
+        self.cmux.panes[SURF_A]["working"] = False
+        self.tick(NOW + 50)
+        self.assertEqual(self.cmux.entered(), [SURF_A])
+
+    def test_typing_uses_the_pane_the_session_is_in_now(self):
+        self.add_stalled("s1", surface=SURF_A)
+        self.cmux.add_pane(SURF_A)
+        self.cmux.add_pane(SURF_B)
+        self.tick(NOW)
+        self.add_stalled("s1", surface=SURF_B)                       # resumed in another pane
+        self.tick(NOW + 35)
+        self.assertEqual(self.cmux.entered(), [SURF_B])
+        self.assertNotIn(("screen", SURF_A), self.cmux.calls)
+
+    def test_stall_sets_out_until_from_transcript(self):
+        self.add_stalled("s1")
+        self.tick(NOW)
+        self.assertEqual(self.state().out_until, {"kz": 1796836200})
+
+    def test_stall_without_reset_time_is_out_one_hour(self):
+        self.add_session("s1", [user_line(STALL_AT - 1, "go"), stall_line(STALL_AT, resets_at=None)])
+        self.tick(NOW)
+        self.assertEqual(self.state().out_until, {"kz": NOW + 3600})
+        self.assertEqual(self.live_uuid(), PERS)
+
+    def test_old_stall_from_before_the_switch_does_not_trigger_again(self):
+        self.add_stalled("s1")
+        self.tick(NOW)
+        self.assertEqual(self.live_uuid(), PERS)
+        for later in (NOW + 1, NOW + 5, NOW + 20):
+            self.tick(later)
+        self.assertEqual(self.live_uuid(), PERS)
+        self.assertEqual(len(self.switches()), 1)
+        self.assertEqual(len(self.state().continue_queue), 1)
+
+    def test_old_stall_without_reset_time_does_not_trigger_again_either(self):
+        self.add_session("s1", [stall_line(STALL_AT, resets_at=None)])
+        self.tick(NOW)
+        self.tick(NOW + 5)
+        self.assertEqual((self.live_uuid(), len(self.switches())), (PERS, 1))
+
+    def test_stall_after_the_switch_with_the_previous_accounts_reset_is_a_straggler(self):
+        self.sign_in("pers")
+        self.edit_state(lambda st: setattr(st, "last_switch", {"at": NOW - 10, "from": "kz", "to": "pers",
+                                                               "reason": "wall"}))
+        transcript = self.add_session("late", [user_line(NOW - 6, "go"), stall_line(NOW - 5, RESET)], surface=SURF_B)
+        self.cmux.add_pane(SURF_B)
+        self.tick(NOW)
+        st = self.state()
+        self.assertEqual(self.live_uuid(), PERS)                    # not the new account's wall
+        self.assertEqual(st.out_until, {"kz": RESET})               # the previous account is out
+        self.assertEqual(st.continue_queue, [{"surface": SURF_B, "transcript": transcript, "session_id": "late",
+                                              "at": NOW - 5, "due": NOW + 30, "tries": 0}])
+        self.assertEqual(self.cmux.notes(), [])
+        self.tick(NOW + 30)
+        self.assertEqual(self.cmux.entered(), [SURF_B])
+
+    def test_stall_matching_the_previous_accounts_out_until_is_a_straggler(self):
+        (self.p.bar_dir / "acct" / "kz@example.com").unlink()     # no reset on record: rule 2 decides
+        self.sign_in("pers")
+        self.edit_state(lambda st: (setattr(st, "last_switch", {"at": NOW - 10, "to": "pers"}),
+                                    st.out_until.update({"kz": RESET + 5})))
+        self.add_session("late", [stall_line(NOW - 5, RESET + 5)], surface=SURF_B)
+        self.tick(NOW)
+        self.assertEqual((self.live_uuid(), len(self.state().continue_queue)), (PERS, 1))
+
+    def test_a_new_stall_of_the_active_account_is_its_wall(self):
+        self.sign_in("pers")
+        self.edit_state(lambda st: setattr(st, "last_switch", {"at": NOW - 600, "to": "pers"}))
+        self.add_session("p1", [stall_line(NOW - 5, RESET + 999)])
+        self.tick(NOW)
+        self.assertEqual(self.live_uuid(), KZ)
+        self.assertEqual(self.state().out_until, {"pers": RESET + 999})
+
+    def test_hand_switch_records_the_switch_and_waits_35s_before_continuing(self):
+        self.kc.items[LIVE] = {"claudeAiOauth": login(PERS, "pers")}   # /login done by hand
+        self.write_claude_json({"oauthAccount": PERS_ID})
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        lines = self.tick(NOW)
+        st = self.state()
+        self.assertEqual(st.active, "pers")
+        self.assertEqual(st.last_switch, {"at": NOW, "from": "kz", "to": "pers", "reason": "hand-login"})
+        self.assertEqual(self.switch_log(), [st.last_switch])
+        self.assertTrue((self.p.bar_dir / "sess" / "s1.stale").exists())
+        self.assertEqual([(e["session_id"], e["due"]) for e in st.continue_queue], [("s1", NOW + 35)])
+        self.assertIn("adopted the hand login of pers (known account)", lines)
+        self.tick(NOW + 34)
+        self.assertEqual(self.cmux.pane_calls(), [])
+        self.tick(NOW + 35)
+        self.assertEqual(self.cmux.entered(), [SURF_A])
+
+    def test_no_typing_within_35s_of_a_switch_even_for_an_entry_that_is_due(self):
+        transcript = self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.sign_in("pers")
+        self.edit_state(lambda st: (setattr(st, "last_switch", {"at": NOW - 5, "to": "pers"}),
+                                    st.notified.update({"cont:s1:%d" % STALL_AT: NOW - 100}),
+                                    st.continue_queue.append({"surface": SURF_A, "transcript": transcript,
+                                                              "session_id": "s1", "at": STALL_AT, "due": NOW - 20,
+                                                              "tries": 1})))
+        self.tick(NOW)
+        self.assertEqual(self.cmux.pane_calls(), [])
+        self.assertEqual(self.state().continue_queue[0]["due"], NOW + 30)
+
+    def test_session_outside_cmux_is_notified_once(self):
+        self.add_stalled("s1", surface="")
+        self.add_stalled("s2", surface="")
+        self.tick(NOW)
+        self.tick(NOW + 5)
+        self.tick(NOW + 60)
+        self.assertEqual(self.cmux.notes(), ["A session outside cmux is waiting: type continue"])
+        st = self.state()
+        self.assertEqual(st.continue_queue, [])
+        self.assertIn("cont:s1:%d" % STALL_AT, st.notified)
+        self.assertIn("cont:s2:%d" % STALL_AT, st.notified)
+
+    def test_locked_account_at_limit_notifies_once(self):
+        self.edit_settings(lambda s: setattr(s, "lock", "kz"))
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        for at in (NOW, NOW + 5, NOW + 60):
+            self.tick(at)
+        self.assertEqual(self.cmux.notes(), ["Locked account kz is at its limit"])
+        self.assertEqual(self.live_uuid(), KZ)
+        self.assertEqual(self.state().continue_queue, [])
+        self.assertEqual(self.cmux.pane_calls(), [])
+
+    def test_locked_accounts_pane_still_stalled_after_its_reset_is_continued(self):
+        self.edit_settings(lambda s: setattr(s, "lock", "kz"))
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)
+        self.tick(RESET + 60)
+        self.assertEqual([(e["session_id"], e["due"]) for e in self.state().continue_queue], [("s1", RESET + 95)])
+        self.tick(RESET + 95)
+        self.assertEqual(self.cmux.entered(), [SURF_A])
+        self.assertEqual(self.live_uuid(), KZ)
+
+    def test_all_out_notifies_once_then_back(self):
+        self.write_acct("pers@example.com", 100, NOW + 600, 30, WEEK)
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)
+        self.tick(NOW + 5)
+        self.assertEqual(self.cmux.notes(), ["All accounts are out. First back: pers at %s" % hhmm(NOW + 600)])
+        self.assertEqual(self.live_uuid(), KZ)
+        self.tick(NOW + 600)                                         # pers's window rolled over
+        self.assertEqual(self.live_uuid(), PERS)
+        self.assertEqual(self.cmux.notes()[1:], ["pers is back"])
+        st = self.state()
+        self.assertNotIn("all-out", st.notified)
+        self.assertEqual([(e["session_id"], e["due"]) for e in st.continue_queue], [("s1", NOW + 635)])
+
+    def test_all_out_then_the_active_account_resets_and_its_panes_are_continued(self):
+        self.edit_settings(lambda s: setattr(store.account(s, "pers"), "paused", "manual"))
+        self.add_stalled("s1")
+        self.cmux.add_pane(SURF_A)
+        self.tick(NOW)
+        self.assertEqual(self.cmux.notes(), ["All accounts are out. First back: kz at %s" % hhmm(RESET)])
+        self.tick(RESET + 1)
+        self.assertEqual(self.cmux.notes()[1:], ["kz is back"])
+        st = self.state()
+        self.assertEqual((st.out_until, st.continue_queue), ({}, []))
+        self.assertNotIn("all-out", st.notified)
+        self.tick(RESET + 59)
+        self.assertEqual(self.state().continue_queue, [])            # Claude Code normally carries on by itself
+        self.tick(RESET + 60)
+        self.assertEqual([(e["session_id"], e["due"]) for e in self.state().continue_queue], [("s1", RESET + 95)])
+        self.tick(RESET + 95)
+        self.assertEqual(self.cmux.entered(), [SURF_A])
+        self.assertEqual(self.live_uuid(), KZ)
+
+    def test_first_back_more_than_a_day_away_shows_the_weekday(self):
+        self.write_acct("pers@example.com", 30, RESET, 100, NOW + 3 * DAY)
+        self.add_stalled("s1")
+        self.tick(NOW)
+        self.assertEqual(self.cmux.notes(), ["All accounts are out. First back: kz at %s" % hhmm(RESET)])
+        self.edit_state(lambda st: (st.notified.pop("all-out"), st.out_until.update({"kz": NOW + 2 * DAY})))
+        self.tick(NOW + 5)
+        self.assertEqual(self.cmux.notes()[1],
+                         "All accounts are out. First back: kz at %s"
+                         % time.strftime("%a %H:%M", time.localtime(NOW + 2 * DAY)))
+
+
+# ------------------------------------------------------------------------------- swap errors
+
+class SwapErrorTests(WatcherTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)       # an early move is due
+
+    def renewing(self, on=True):
+        lock = self.p.claude_dir / swap.REFRESH_LOCK
+        if on:
+            lock.write_text("")
+        elif lock.exists():
+            lock.unlink()
+
+    def test_retryable_swap_error_is_silent(self):
+        self.renewing()
+        lines = self.tick(NOW)
+        self.assertEqual(self.cmux.notes(), [])
+        self.assertEqual((self.live_uuid(), self.paused("pers")), (KZ, ""))
+        self.assertEqual(self.state().notified["retry-since:pers"], NOW)
+        self.assertIn("switch to pers not done, trying again: Claude Code is renewing its login; try again later",
+                      lines)
+
+    def test_retryable_swap_error_for_300s_notifies_once(self):
+        self.renewing()
+        for at in (NOW, NOW + 150, NOW + 299):
+            self.tick(at)
+        self.assertEqual(self.cmux.notes(), [])
+        self.tick(NOW + 300)
+        self.tick(NOW + 305)
+        self.assertEqual(self.cmux.notes(), [
+            "Switching to pers keeps failing: Claude Code is renewing its login; try again later"])
+        self.renewing(False)
+        self.tick(NOW + 310)
+        self.assertEqual(self.live_uuid(), PERS)
+        self.assertFalse([k for k in self.state().notified if k.startswith("retry")])
+
+    def test_retry_clock_starts_again_when_no_switch_is_wanted_any_more(self):
+        self.renewing()
+        self.tick(NOW)
+        self.write_acct("kz@example.com", 50, RESET, 20, WEEK)       # no longer due
+        self.tick(NOW + 100)
+        self.assertFalse([k for k in self.state().notified if k.startswith("retry")])
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)
+        self.tick(NOW + 400)
+        self.assertEqual((self.state().notified["retry-since:pers"], self.cmux.notes()), (NOW + 400, []))
+
+    def test_failed_swap_pauses_target_and_notifies(self):
+        del self.kc.items[(PARK_SERVICE, PERS)]
+        lines = self.tick(NOW)
+        self.assertEqual(self.paused("pers"), "failing")
+        self.assertEqual(self.cmux.notes(), ["Switch to pers failed"])
+        self.assertEqual(self.live_uuid(), KZ)
+        self.assertIn("switch to pers failed: pers has no usable parked login; sign in again (acct login pers)", lines)
+        self.tick(NOW + 5)
+        self.assertEqual(len(self.cmux.notes()), 1)
+
+    def test_unknown_account_from_the_swap_is_handled_like_a_failed_swap(self):
+        with mock.patch.object(swap, "switch_to", side_effect=store.UnknownAccount("unknown account: pers")):
+            self.tick(NOW)
+        self.assertEqual((self.paused("pers"), self.cmux.notes()), ("failing", ["Switch to pers failed"]))
+
+
+# ------------------------------------------------------------------------------- paid usage
+
+class PaidUsageTests(WatcherTestCase):
+    def can_spend(self, ident=KZ_ID, reason=None):
+        self.write_claude_json({"oauthAccount": ident, "cachedExtraUsageDisabledReason": reason})
+
+    def test_paid_usage_pauses_and_notifies_once(self):
+        self.can_spend()
+        self.tick(NOW)
+        self.assertEqual(self.live_uuid(), PERS)
+        self.assertEqual(self.paused("kz"), "paid-usage")
+        self.assertEqual(self.state().last_switch["reason"], "paid-usage")
+        self.tick(NOW + 5)
+        self.tick(NOW + 60)
+        self.assertEqual(self.cmux.notes(), ["kz can spend paid credits: taken out of automatic use (acct resume kz)"])
+
+    def test_pause_is_saved_before_a_failing_swap(self):
+        self.can_spend()
+        seen = []
+        real_switch_to = swap.switch_to
+
+        def look_at_disk_first(*args, **kwargs):
+            seen.append(store.account(store.load_settings(self.p), "kz").paused)
+            return real_switch_to(*args, **kwargs)
+
+        def parked_pers_unreadable(service, account):
+            if (service, account) == (PARK_SERVICE, PERS):
+                raise KeychainError("reading keychain service %r failed (simulated)" % service)
+        self.kc.before_read = parked_pers_unreadable
+        with mock.patch.object(swap, "switch_to", side_effect=look_at_disk_first):
+            lines = self.tick(NOW)
+        self.assertEqual(seen, ["paid-usage"])                       # on disk before the swap began
+        self.assertEqual(self.paused("kz"), "paid-usage")            # and still after it failed
+        self.assertEqual(self.live_uuid(), KZ)
+        self.assertIn("switch to pers not done, trying again: the parked login of pers could not be read; "
+                      "try again later", lines)
+
+    def test_pause_stays_when_the_swap_fails_for_good(self):
+        self.can_spend()
+        del self.kc.items[(PARK_SERVICE, PERS)]
+        self.tick(NOW)
+        self.assertEqual((self.paused("kz"), self.paused("pers")), ("paid-usage", "failing"))
+        self.assertEqual(self.cmux.notes(), ["kz can spend paid credits: taken out of automatic use (acct resume kz)",
+                                             "Switch to pers failed"])
+
+    def test_two_accounts_that_can_spend_do_not_flip_back(self):
+        self.can_spend()
+        self.tick(NOW)
+        self.can_spend(PERS_ID)                                      # pers can spend as well
+        self.tick(NOW + 5)
+        self.tick(NOW + 700)
+        self.assertEqual(self.live_uuid(), PERS)
+        self.assertEqual((self.paused("kz"), self.paused("pers")), ("paid-usage", "paid-usage"))
+        self.assertEqual(len(self.switches()), 1)
+        self.assertEqual(self.cmux.notes(), [
+            "kz can spend paid credits: taken out of automatic use (acct resume kz)",
+            "pers can spend paid credits: taken out of automatic use (acct resume pers)"])
+
+    def test_resumed_account_that_still_can_spend_is_paused_and_told_again(self):
+        self.edit_settings(lambda s: setattr(store.account(s, "pers"), "paused", "manual"))
+        self.can_spend()
+        self.tick(NOW)                                               # no target: stays, paused
+        self.assertEqual((self.live_uuid(), self.paused("kz")), (KZ, "paid-usage"))
+        self.edit_settings(lambda s: setattr(store.account(s, "kz"), "paused", ""))   # acct resume kz
+        self.tick(NOW + 5)
+        self.assertEqual(self.paused("kz"), "paid-usage")
+        self.assertEqual(len(self.cmux.notes()), 2)
+
+    def test_locked_account_that_can_spend_notifies_once(self):
+        self.edit_settings(lambda s: setattr(s, "lock", "kz"))
+        self.can_spend()
+        self.tick(NOW)
+        self.tick(NOW + 5)
+        self.assertEqual(self.cmux.notes(), ["Locked account kz can spend paid credits"])
+        self.assertEqual((self.live_uuid(), self.paused("kz")), (KZ, ""))
+
+    def test_auto_off_account_that_can_spend_notifies_once_and_again_after_it_stopped(self):
+        self.edit_settings(lambda s: setattr(s, "auto", False))
+        self.can_spend()
+        self.tick(NOW)
+        self.tick(NOW + 5)
+        self.assertEqual(self.cmux.notes(), ["kz can spend paid credits (automatic switching is off)"])
+        self.can_spend(reason="out_of_credits")
+        self.tick(NOW + 10)
+        self.assertNotIn("can-spend:kz", self.state().notified)
+        self.can_spend()
+        self.tick(NOW + 15)
+        self.assertEqual(len(self.cmux.notes()), 2)
+        self.assertEqual((self.live_uuid(), self.paused("kz")), (KZ, ""))
+
+
+# ------------------------------------------------------------------------------- logins, adoption, version
+
+class LoginTests(WatcherTestCase):
+    def ends_in(self, name, ends):
+        uuid = {"kz": KZ, "pers": PERS}[name]
+        self.kc.items[(PARK_SERVICE, uuid)]["claudeAiOauth"]["refreshTokenExpiresAt"] = ends * 1000
+
+    def test_login_expiry_notifications_fire_once_each(self):
+        ends = NOW + 6 * DAY
+        self.ends_in("pers", ends)
+        date = time.strftime("%Y-%m-%d %H:%M", time.localtime(ends))
+        self.tick(NOW)
+        self.tick(NOW + 60)
+        self.assertEqual(self.cmux.notes(), ["Login of pers ends in 6 days (%s): acct login pers" % date])
+        self.tick(ends - DAY)
+        self.tick(ends - DAY + 60)
+        self.assertEqual(self.cmux.notes()[1:], ["Login of pers ends in 1 day (%s): acct login pers" % date])
+        self.tick(ends)
+        self.tick(ends + 60)
+        self.assertEqual(self.cmux.notes()[2:], ["Re-login needed: pers (acct login pers)"])
+        st = self.state()
+        self.assertEqual(st.relogin, ["pers"])
+        for key in ("login7:pers:%d" % ends, "login2:pers:%d" % ends, "relogin:pers:%d" % ends):
+            self.assertIn(key, st.notified)
+        self.ends_in("pers", ends + 30 * DAY)                        # acct login pers
+        self.tick(ends + 120)
+        self.assertEqual(self.state().relogin, [])
+        self.assertEqual(len(self.cmux.notes()), 3)
+
+    def test_login_first_seen_two_days_before_its_end_is_told_once(self):
+        ends = NOW + DAY + 3600
+        self.ends_in("pers", ends)
+        self.tick(NOW)
+        self.tick(NOW + 60)
+        self.assertEqual(len(self.cmux.notes()), 1)
+        self.assertTrue(self.cmux.notes()[0].startswith("Login of pers ends in 2 days ("))
+
+    def test_relogin_account_is_not_switched_to(self):
+        self.ends_in("pers", NOW - 1)
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)
+        self.tick(NOW)
+        self.assertEqual((self.live_uuid(), self.state().relogin), (KZ, ["pers"]))
+
+
+class AdoptionTests(WatcherTestCase):
+    def test_adopting_a_new_account_announces_it(self):
+        self.kc.items[LIVE] = {"claudeAiOauth": login(NEW, "new")}
+        self.write_claude_json({"oauthAccount": NEW_ID})
+        self.tick(NOW)
+        s, st = self.settings(), self.state()
+        self.assertEqual([a.name for a in s.accounts], ["kz", "pers", "new"])
+        self.assertEqual(st.last_switch, {"at": NOW, "from": "kz", "to": "new", "reason": "hand-login"})
+        self.assertEqual(self.cmux.notes(), ["New account new added last"])
+
+    def test_keychain_error_from_adoption_skips_the_rest_and_saves_what_changed(self):
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)       # would move early
+        self.add_stalled("s1")
+
+        def locked_keychain(service, account):
+            if (service, account) == LIVE:
+                raise KeychainError("reading keychain service %r failed (security exit 36)" % service)
+        self.kc.before_read = locked_keychain
+        lines = self.tick(NOW)
+        self.assertIn("keychain: reading keychain service 'Claude Code-credentials' failed (security exit 36); "
+                      "rest of the tick skipped", lines)
+        st = self.state()
+        self.assertEqual(st.notified.get("version-check-at"), NOW)  # the version check ran first and was saved
+        self.assertEqual((st.active, st.out_until, st.continue_queue), ("kz", {}, []))
+        self.assertEqual(self.kc.writes, [])
+        self.assertFalse(self.p.bar_conf.exists())
+        self.assertEqual(self.cmux.notes(), [])
+
+
+class VersionTests(WatcherTestCase):
+    def test_new_claude_version_passing_check(self):
+        self.version = "2.1.400"
+        self.tick(NOW)
+        self.assertEqual(self.cmux.notes(), ["Claude Code 2.1.400: login storage unchanged"])
+        self.assertEqual((self.state().verified_version, self.settings().auto), ("2.1.400", True))
+        self.tick(NOW + 60)
+        self.assertEqual(self.version_calls, 1)
+        self.tick(NOW + 1800)
+        self.assertEqual((self.version_calls, len(self.cmux.notes())), (2, 1))
+
+    def test_new_claude_version_failing_check_turns_auto_off(self):
+        self.version = "2.1.400"
+        self.write_claude_json({"numStartups": 3})
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)       # would move early
+        self.tick(NOW)
+        self.assertFalse(self.settings().auto)
+        self.assertEqual(self.state().verified_version, VERSION)
+        self.assertEqual(self.cmux.notes(), [
+            "Claude Code updated: automatic switching is off (.claude.json has no oauthAccount.accountUuid)"])
+        self.assertEqual(self.live_uuid(), KZ)
+
+    def test_version_that_cannot_be_read_changes_nothing_and_is_tried_after_1800s(self):
+        for failure in ("", None, OSError("no such file")):
+            with self.subTest(failure=failure):
+                self.version, self.version_calls = failure, 0
+                self.edit_state(lambda st: st.notified.pop("version-check-at", None))
+                before = (self.settings(), self.state().verified_version)
+                self.tick(NOW)
+                self.tick(NOW + 1799)
+                self.assertEqual(self.version_calls, 1)
+                self.assertEqual((self.settings(), self.state().verified_version), before)
+                self.tick(NOW + 1800)
+                self.assertEqual(self.version_calls, 2)
+                self.assertEqual(self.cmux.notes(), [])
+
+
+# ------------------------------------------------------------------------------- the rest of a tick
+
+class HousekeepingTests(WatcherTestCase):
+    def test_cost_is_logged_ten_minutes_after_a_switch(self):
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)
+        self.tick(NOW)
+        self.write_acct("pers@example.com", 17, RESET + 3000, 6, WEEK + 3000)
+        self.tick(NOW + 599)
+        self.assertEqual(len(self.switch_log()), 1)
+        self.tick(NOW + 600)
+        self.assertEqual(self.switch_log()[1],
+                         {"at": NOW + 600, "cost_of": NOW, "to": "pers", "target_after": {"p5": 17, "p7": 6}})
+        self.assertIsNone(self.state().pending_cost)
+        self.tick(NOW + 1300)
+        self.assertEqual(len(self.switch_log()), 2)
+
+    def test_bar_conf_written_only_on_change(self):
+        lines = self.tick(NOW)
+        self.assertIn("status bar accounts file updated", lines)
+        self.assertEqual(self.p.bar_conf.read_text(), "kz@example.com|kz|Team|\npers@example.com|pers|Max|\n")
+        inode = os.stat(self.p.bar_conf).st_ino
+        lines = self.tick(NOW + 5)
+        self.assertNotIn("status bar accounts file updated", lines)
+        self.assertEqual(os.stat(self.p.bar_conf).st_ino, inode)
+        self.edit_settings(lambda s: setattr(store.account(s, "pers"), "paused", "manual"))
+        self.tick(NOW + 10)
+        self.assertEqual(self.p.bar_conf.read_text(), "kz@example.com|kz|Team|\npers@example.com|pers|Max|⏸\n")
+
+    def test_quiet_tick_says_nothing_and_rewrites_nothing(self):
+        self.tick(NOW)
+        mtimes = [os.stat(self.p.home / name).st_mtime_ns for name in (store.SETTINGS_FILE, store.STATE_FILE)]
+        self.assertEqual(self.tick(NOW + 5), [])
+        self.assertEqual([os.stat(self.p.home / name).st_mtime_ns
+                          for name in (store.SETTINGS_FILE, store.STATE_FILE)], mtimes)
+
+    def test_old_continue_keys_are_pruned_after_a_day(self):
+        self.edit_state(lambda st: st.notified.update({"cont:x:1": NOW - DAY - 1, "cont:y:2": NOW - DAY,
+                                                       "login7:kz:5": NOW - 9 * DAY}))
+        self.tick(NOW)
+        notified = self.state().notified
+        self.assertNotIn("cont:x:1", notified)
+        self.assertIn("cont:y:2", notified)
+        self.assertIn("login7:kz:5", notified)
+
+    def test_old_sessions_are_pruned(self):
+        self.add_session("ancient", [answer_line(NOW - 2 * DAY)], seen=NOW - 2 * DAY)
+        self.tick(NOW)
+        self.assertFalse((self.p.bar_dir / "sess" / "ancient").exists())
+
+    def test_damaged_queue_entry_is_dropped(self):
+        self.edit_state(lambda st: st.continue_queue.extend(["junk", {"surface": SURF_A, "due": NOW}]))
+        lines = self.tick(NOW)
+        self.assertEqual(self.state().continue_queue, [])
+        self.assertEqual(lines.count("dropped a damaged continue entry"), 2)
+
+    def test_tick_survives_cmux_missing(self):
+        broken = FakeCmux(broken=True)
+        self.version = "2.1.400"
+        self.add_stalled("s1")
+        lines = self.tick(NOW, cmux=broken)
+        self.assertEqual(self.live_uuid(), PERS)
+        self.assertIn("notify failed: Claude Code 2.1.400: login storage unchanged", lines)
+        lines = self.tick(NOW + 35, cmux=broken)
+        self.assertIn("notify failed: Could not continue a pane: the pane is gone or cmux failed", lines)
+        self.assertEqual(self.state().continue_queue, [])
+
+    def test_notify_that_raises_is_a_log_line(self):
+        class Raising(FakeCmux):
+            def notify(self, title, body):
+                raise OSError("cmux socket gone")
+        self.version = "2.1.400"
+        lines = self.tick(NOW, cmux=Raising())
+        self.assertIn("notify failed: Claude Code 2.1.400: login storage unchanged", lines)
+
+    def test_store_busy_skips(self):
+        self.write_acct("kz@example.com", 96, RESET, 20, WEEK)
+        fd = os.open(str(self.p.home / store.LOCK_FILE), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with mock.patch.object(watcher, "LOCK_TIMEOUT", 0.05):
+            self.assertEqual(self.tick(NOW), ["store busy, skipped"])
+        self.assertEqual((self.kc.reads, self.cmux.calls, self.version_calls), ([], [], 0))
+
+    def test_damaged_state_file_notifies_once_per_hour(self):
+        (self.p.home / store.STATE_FILE).write_text("{broken")
+        expected = "Account files are damaged: %s is damaged (not valid JSON)" % (self.p.home / store.STATE_FILE)
+        self.assertEqual(self.tick(NOW), [expected])
+        self.assertEqual(self.tick(NOW + 60), [expected])
+        self.assertEqual(self.cmux.notes(), [expected])
+        self.tick(NOW + 3600)
+        self.assertEqual(self.cmux.notes(), [expected, expected])
+        self.assertEqual((self.kc.reads, self.kc.writes, self.version_calls), ([], [], 0))
+        self.assertEqual((self.p.home / store.STATE_FILE).read_text(), "{broken")
+
+    def test_damaged_settings_file_is_reported_too(self):
+        (self.p.home / store.SETTINGS_FILE).write_text("[]")
+        (line,) = self.tick(NOW)
+        self.assertTrue(line.startswith("Account files are damaged: "))
+        self.assertIn("settings.json is damaged", line)
+
+
+# ------------------------------------------------------------------------------- run
+
+class RunTests(WatcherTestCase):
+    def setUp(self):
+        super().setUp()
+        self.fake_time = NOW
+        self.out = io.StringIO()
+
+    def advance(self, seconds):
+        self.sleeps.append(seconds)
+        self.fake_time += seconds
+
+    def run_watcher(self, **kwargs):
+        options = dict(sleep=self.advance, clock=lambda: self.fake_time, keychain=self.kc, cmux=self.cmux,
+                       claude_version=self.claude_version, out=self.out)
+        options.update(kwargs)
+        interval = options.pop("interval", 5.0)
+        watcher.run(self.p, interval, **options)
+
+    def log(self):
+        return (self.p.home / watcher.LOG_FILE).read_text(encoding="utf-8")
+
+    def test_run_two_ticks_and_log_with_local_timestamps(self):
+        self.version = "2.1.400"
+        self.run_watcher(interval=1800.0, max_ticks=2)
+        self.assertEqual(self.version_calls, 2)
+        self.assertEqual(self.sleeps, [1800.0])
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW))
+        lines = self.log().splitlines()
+        self.assertTrue(lines[0].startswith(stamp + " watcher started"))
+        self.assertIn(stamp + " notified: Claude Code 2.1.400: login storage unchanged", lines)
+        self.assertTrue(lines[-1].endswith(" watcher stopped"))
+        self.assertEqual(stat.S_IMODE(os.stat(self.p.home / watcher.LOG_FILE).st_mode), 0o600)
+        self.assertEqual(self.out.getvalue(), "")
+
+    def test_second_instance_prints_one_line_and_returns(self):
+        self.p.home.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.p.home / "watcher.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with mock.patch.object(watcher, "tick") as tick:
+            self.run_watcher(max_ticks=1)
+        tick.assert_not_called()
+        self.assertEqual(len(self.out.getvalue().splitlines()), 1)
+        self.assertFalse((self.p.home / watcher.LOG_FILE).exists())
+
+    def test_log_is_rotated_past_1mb(self):
+        self.p.home.mkdir(parents=True, exist_ok=True)
+        big = "x" * (watcher.LOG_LIMIT + 1)
+        (self.p.home / watcher.LOG_FILE).write_text(big)
+        (self.p.home / (watcher.LOG_FILE + ".1")).write_text("older\n")
+        self.run_watcher(max_ticks=1)
+        self.assertEqual((self.p.home / (watcher.LOG_FILE + ".1")).read_text(), big)
+        log = self.log()
+        self.assertLess(len(log), 1000)
+        self.assertIn("watcher started", log)
+        self.assertEqual(stat.S_IMODE(os.stat(self.p.home / watcher.LOG_FILE).st_mode), 0o600)
+
+    def test_failing_tick_is_one_log_line_and_the_loop_goes_on(self):
+        failure = RuntimeError("boom sk-ant-oat01-abcDEF_123 and " + "ab" * 40)
+        with mock.patch.object(watcher, "tick", side_effect=[failure, ["second tick"]]):
+            self.run_watcher(max_ticks=2)
+        log = self.log()
+        self.assertIn("tick failed: RuntimeError: boom [hidden] and [hidden]", log)
+        self.assertIn("second tick", log)
+        self.assertNotIn("abcDEF", log)
+        self.assertNotIn("abab", log)
+
+    def test_sigterm_and_sigint_end_the_loop_after_the_tick(self):
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum):
+                before = signal.getsignal(signum)
+                calls = []
+
+                def sleep_then_signal(seconds):
+                    if calls:
+                        raise AssertionError("the loop went on after the signal")
+                    calls.append(seconds)
+                    signal.raise_signal(signum)
+                with mock.patch.object(watcher, "tick", return_value=["one tick"]) as tick:
+                    self.run_watcher(sleep=sleep_then_signal)
+                self.assertEqual(tick.call_count, 1)
+                self.assertEqual(signal.getsignal(signum), before)
+                self.assertTrue(self.log().rstrip("\n").endswith("watcher stopped"))
+
+
+if __name__ == "__main__":
+    unittest.main()

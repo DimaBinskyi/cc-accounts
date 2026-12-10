@@ -206,6 +206,16 @@ account, give it a login folder of its own before turning automatic switching on
 `CLAUDE_CONFIG_DIR` set to a folder of its own and sign it in there once (`claude auth login`). It then keeps
 its own login and the tool leaves it alone.
 
+The Dzen Money agent on this Mac is set up that way. Its folder is `~/.claude-dzen`, named by the line
+`CLAUDE_CONFIG_DIR=/Users/admin/.claude-dzen` in the agent's `apps/agent/.env`, and it is signed in to the
+personal account. Its login is a Keychain item of its own (`Claude Code-credentials-2a4170df`), which the
+tool never reads or writes. When that login ends, sign it in again and restart the agent:
+
+```
+CLAUDE_CONFIG_DIR=~/.claude-dzen claude auth login
+launchctl kickstart -k gui/$(id -u)/com.dmytro.dzen-money-agent
+```
+
 ## Uninstall
 
 ```
@@ -214,7 +224,9 @@ acct uninstall
 
 Boots the launch agent out and removes it (`launch agent removed`), the `/usr/local/bin/acct` link (only if
 it points into the copy or into this folder), the skill files the tool brought (other files in those skill
-folders stay) and the copy in `~/.claude/accounts/app`. The status bar's accounts file is rewritten with the
+folders stay) and the copy in `~/.claude/accounts/app`. If the launch agent file cannot be removed, the copy
+is kept and the command says so (launchd would otherwise keep starting a program that is gone); remove
+`~/Library/LaunchAgents/com.dmytro.cc-accounts.plist` by hand and run it again. The status bar's accounts file is rewritten with the
 account lines only, without marks, since nothing keeps them up to date any more. The parked logins and the
 settings stay in the Keychain (service `cc-accounts`) and `~/.claude/accounts`. The status bar is not put
 back: the new one works without the tool. To forget one account use `acct remove <name>`.

@@ -11,10 +11,20 @@ status bar. `acct` is its command line. It is Python 3 standard library only and
 ./acct install
 ```
 
-Seven steps, one line each; safe to run twice. It moves the earlier spike's parked logins into the tool's
-own Keychain items, links `/usr/local/bin/acct`, installs the status bar (and runs its test), copies the two
-skills and loads the launch agent that runs the watcher. The first install leaves **automatic switching
-off**: use the tool by hand for a while, then turn it on with `acct auto on`.
+Run it from this folder (the repository). Eight steps, one line each; safe to run twice. It moves the earlier
+spike's parked logins into the tool's own Keychain items, **copies the program to `~/.claude/accounts/app`**,
+links `/usr/local/bin/acct` to that copy, installs the status bar from the copy (and runs its test), copies
+the two skills and loads the launch agent that runs the copy's watcher. The first install leaves **automatic
+switching off**: use the tool by hand for a while, then turn it on with `acct auto on`.
+
+The installed tool runs from the copy, never from this folder, so editing the code here changes nothing on
+its own: after a change run `./acct install` again **from the repository** (the `acct` on your PATH would
+copy the old copy onto itself). A copy that fails leaves the previous one in place and stops the install.
+
+If the install prints `note: add "refreshInterval": 60 to statusLine in settings.json, ...`, add that key to
+the `statusLine` entry of `~/.claude/settings.json` yourself (the tool only reads that file). Without it the
+status bar is only redrawn when Claude Code answers, and a pane that has been stopped at a limit for two
+hours is forgotten before its account is back.
 
 ## Commands
 
@@ -37,7 +47,7 @@ off**: use the tool by hand for a while, then turn it on with `acct auto on`.
 | `acct usage` | the status and the last five switches |
 | `acct watch` | run the watcher (what the launch agent runs) |
 | `acct tick` | run one round of the watcher and print what it did |
-| `acct install` / `acct uninstall` | set up / take away the watcher, skills and link |
+| `acct install` / `acct uninstall` | copy the program and set up the watcher, status bar, skills and link from the copy / take them away |
 | `acct help` | this list |
 
 Inside Claude Code the skills `/usage` (shows `acct usage`) and `/acct <arguments>` run the same commands.
@@ -112,7 +122,8 @@ released`, and a `/login` by hand to another account does too (with a notificati
 | status bar and its accounts file | `~/.claude/statusline.sh`, `~/.claude/statusline-accounts.conf` |
 | earlier status bar files | `~/.claude/backups/<file>.<date>` |
 | launch agent | `~/Library/LaunchAgents/com.dmytro.cc-accounts.plist` |
-| command link and skills | `/usr/local/bin/acct`, `~/.claude/skills/usage`, `~/.claude/skills/acct` |
+| the installed copy of the program | `~/.claude/accounts/app/` |
+| command link (to the copy) and skills | `/usr/local/bin/acct`, `~/.claude/skills/usage`, `~/.claude/skills/acct` |
 
 No file, log or message of the tool holds a token; tokens exist only in the Keychain.
 
@@ -125,13 +136,84 @@ switching turns itself off and you are notified; switching by hand (`acct use`) 
 storage allows, and every write is read back to be sure. Look at `watcher.log`, then turn switching on again
 with `acct auto on` once the tool matches the new Claude Code.
 
+## When something goes wrong
+
+Notifications come through cmux with the title "Claude accounts". When three in a row could not be sent, the
+status bar says `cmux unreachable`. Every notification, and what to do:
+
+| Notification | What to do |
+|---|---|
+| `Re-login needed: <name> (acct login <name>)` | the login of `<name>` has ended: run `acct login <name>` |
+| `Login of <name> ends in <N days> (<date>): acct login <name>` | renew it before that date with `acct login <name>` |
+| `New account <name> added last` | you signed in by hand (`/login`) to an account the tool did not know; it is now the last one in the order. Rename it with `acct rename` if you like |
+| `Lock on <name> released: you signed in to <other>` | you signed in by hand to another account while `<name>` was locked; lock again with `acct lock` if you want |
+| `<name> can spend paid credits: taken out of automatic use (acct resume <name>)` | that account may use paid extra usage, so automatic switching no longer picks it (`⏸ paid`). Turn paid usage off for it, then `acct resume <name>` |
+| `Locked account <name> can spend paid credits` | the locked account may use paid extra usage; the lock keeps it in use. `acct unlock` or turn paid usage off |
+| `<name> can spend paid credits (automatic switching is off)` | as above, with automatic switching off: switch by hand (`acct use`) or turn paid usage off |
+| `Locked account <name> is at its limit` | the lock keeps you on it: wait for the reset, or `acct use <other>` (that ends the lock) |
+| `All accounts are out. First back: <name> at <time>` (or `unknown`) | every account is at a limit; nothing to do, the watcher moves on when one is back |
+| `<name> is back` | an account came back after all were out; the watcher carries on by itself |
+| `Switch to <name> failed` | the switch went wrong and could not be tried again; `<name>` is paused (`⏸ failing`, see below) |
+| `Switching to <name> keeps failing: <reason>` | the watcher keeps trying (for example while Claude Code renews its login); look at the reason and `watcher.log` if it does not clear up |
+| `A session outside cmux is waiting: type continue` | a session that is not in a cmux pane stopped at a limit; the tool never types outside cmux, so type `continue` there yourself |
+| `A pane did not continue after two tries` | look at that pane and type `continue` yourself |
+| `Could not continue a pane: its input line is not empty` | the watcher does not type over your draft; finish or clear it and type `continue` |
+| `Could not continue a pane: the limit menu did not close` | close Claude Code's limit menu with `Esc` (never pick paid credits) and type `continue` |
+| `Could not continue a pane: the pane is gone or cmux failed` | the pane was closed or cmux did not answer; nothing to do unless the session still waits |
+| `Claude Code <version>: login storage unchanged` | after an update the tool checked how Claude Code stores its login; all is well |
+| `Claude Code updated: automatic switching is off (<problem>)` | see "After a Claude Code update" below |
+| `Claude Code's version could not be read: run "acct install"` | Claude Code moved (for example after a node upgrade); run `./acct install` from the repository so the tool finds it again. Until then the storage check cannot run |
+| `Account files are damaged: <file and problem>` | a settings or state file in `~/.claude/accounts` cannot be read; the watcher touches nothing until it is repaired (told once an hour) |
+| `The account watcher is failing: see watcher.log` | every round of the watcher fails; the reason is in `~/.claude/accounts/watcher.log` (told once an hour) |
+
+**`⏸ failing`.** Switching to that account failed and could not be retried, so automatic switching leaves it
+alone. The reason is in `watcher.log` (the line `switch to <name> failed: ...`). Fix it, then
+`acct resume <name>`; `acct login <name>` clears it too. The cause is not always the paused account: the
+switch also fails when the signed-in side is broken, for example when Claude Code has no stored login (sign
+in with `/login`) or when `~/.claude.json` cannot be read as JSON.
+
+**"restoring the previous login also failed".** A switch failed halfway and putting the previous login back
+failed too: Claude Code may be signed in to the wrong account or to none. Run `acct status`, then `acct use
+<name>` for the account you want, or `/login` in Claude Code. Before each swap the tool copies
+`~/.claude.json` to `~/.claude/accounts/backups/claude.json.<time>` (the last five are kept), so an identity
+that went wrong can be taken from there.
+
+**A `/login` by hand.** The watcher notices it within seconds: the login is parked under its account (a new
+account is added last), the account becomes the one in use, a lock on another account is released, and what
+the tool knew about the account's limits is forgotten and read afresh. Like `acct use`, a hand login holds
+the watcher back (below).
+
+**The hold after `acct use`.** Choosing an account yourself (`acct use`, `acct lock`, `/login`) means the
+watcher does not move you back to an account higher in the order by itself. It still moves on when the
+account in use reaches 95 % of the 5-hour limit, 98 % of the week or a limit; the hold ends with that next
+automatic switch. To stay on one account whatever happens, use `acct lock <name>`.
+
+**Automatic switching off.** With `acct auto off` the tool switches nothing and types nothing into any pane,
+not even `continue`. It still notifies, and `acct use` still works.
+
+**Removing a parked login for good.** `acct remove <name>` forgets the account and deletes its parked login,
+the Keychain item of service `cc-accounts` whose account is that account's id (refused while it is in use or
+locked). Items of that service can also be deleted by hand in Keychain Access; never delete
+`Claude Code-credentials`, Claude Code's own login.
+
+## Other programs on this Mac
+
+Every program that uses Claude Code's default login (the Keychain item `Claude Code-credentials` and
+`~/.claude.json`) follows the account in use: when the tool switches, it switches too. That includes
+`claude` in other terminals and anything that starts `claude` for you. If such a program must stay on one
+account, give it a login folder of its own before turning automatic switching on: run it with
+`CLAUDE_CONFIG_DIR` set to a folder of its own and sign it in there once (`claude auth login`). It then keeps
+its own login and the tool leaves it alone.
+
 ## Uninstall
 
 ```
 acct uninstall
 ```
 
-Boots the launch agent out and removes it, the `/usr/local/bin/acct` link (only if it points into this
-folder) and the two skills. The parked logins and the settings stay in the Keychain (service `cc-accounts`)
-and `~/.claude/accounts`. The status bar is not put back: the new one works without the tool. To forget one
-account use `acct remove <name>`.
+Boots the launch agent out and removes it (`launch agent removed`), the `/usr/local/bin/acct` link (only if
+it points into the copy or into this folder), the skill files the tool brought (other files in those skill
+folders stay) and the copy in `~/.claude/accounts/app`. The status bar's accounts file is rewritten with the
+account lines only, without marks, since nothing keeps them up to date any more. The parked logins and the
+settings stay in the Keychain (service `cc-accounts`) and `~/.claude/accounts`. The status bar is not put
+back: the new one works without the tool. To forget one account use `acct remove <name>`.

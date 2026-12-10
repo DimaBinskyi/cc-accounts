@@ -14,7 +14,7 @@ status bar. `acct` is its command line. It is Python 3 standard library only and
 Run it from this folder (the repository). Eight steps, one line each; safe to run twice. It moves the earlier
 spike's parked logins into the tool's own Keychain items, **copies the program to `~/.claude/accounts/app`**,
 links `/usr/local/bin/acct` to that copy, installs the status bar from the copy (and runs its test), copies
-the two skills and loads the launch agent that runs the copy's watcher. The first install leaves **automatic
+the `/acct` skill and loads the launch agent that runs the copy's watcher. The first install leaves **automatic
 switching off**: use the tool by hand for a while, then turn it on with `acct auto on`.
 
 The installed tool runs from the copy, never from this folder, so editing the code here changes nothing on
@@ -47,10 +47,12 @@ hours is forgotten before its account is back.
 | `acct usage` | the status and the last five switches |
 | `acct watch` | run the watcher (what the launch agent runs) |
 | `acct tick` | run one round of the watcher and print what it did |
-| `acct install` / `acct uninstall` | copy the program and set up the watcher, status bar, skills and link from the copy / take them away |
+| `acct install` / `acct uninstall` | copy the program and set up the watcher, status bar, skill and link from the copy / take them away |
 | `acct help` | this list |
 
-Inside Claude Code the skills `/usage` (shows `acct usage`) and `/acct <arguments>` run the same commands.
+Inside Claude Code the skill `/acct <arguments>` runs the same commands, for example `/acct usage` or
+`/acct use pers`. `/usage` stays Claude Code's own command: the tool brings no skill of that name, and an
+install takes away the `usage` skill an earlier version brought.
 
 ## The picker
 
@@ -124,7 +126,7 @@ released`, and a `/login` by hand to another account does too (with a notificati
 | earlier status bar files | `~/.claude/backups/<file>.<date>` |
 | launch agent | `~/Library/LaunchAgents/com.dmytro.cc-accounts.plist` |
 | the installed copy of the program | `~/.claude/accounts/app/` |
-| command link (to the copy) and skills | `/usr/local/bin/acct`, `~/.claude/skills/usage`, `~/.claude/skills/acct` |
+| command link (to the copy) and skill | `/usr/local/bin/acct`, `~/.claude/skills/acct` |
 
 No file, log or message of the tool holds a token; tokens exist only in the Keychain.
 

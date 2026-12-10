@@ -351,7 +351,7 @@ class OutputTests(InstallTestCase):
         self.assertEqual(self.step(lines, 5), "5. %s -> %s" % (self.where.bin_link, self.app / "acct"))
         self.assertEqual(self.step(lines, 6), "6. status bar installed (earlier files, if any, are in %s)"
                          % self.where.backups)
-        self.assertEqual(self.step(lines, 7), "7. skills usage and acct copied to %s" % self.where.skills_dir)
+        self.assertEqual(self.step(lines, 7), "7. skill acct copied to %s" % self.where.skills_dir)
         self.assertEqual(self.step(lines, 8), "8. launch agent com.dmytro.cc-accounts loaded; it runs the watcher")
 
     def test_home_is_private(self):
@@ -780,7 +780,7 @@ class CopyTests(InstallTestCase):
         def copy_then_mark(p, say):
             done = real_copy(p, say)
             (self.app / "statusline" / "statusline.sh").write_bytes(b"#!/bin/bash\necho from the copy\n")
-            (self.app / "skills" / "usage" / "SKILL.md").write_text("from the copy\n")
+            (self.app / "skills" / "acct" / "SKILL.md").write_text("from the copy\n")
             return done
 
         with mock.patch.object(install, "_copy_program", side_effect=copy_then_mark):
@@ -789,7 +789,7 @@ class CopyTests(InstallTestCase):
         plist = plistlib.loads((self.where.launch_agents / "com.dmytro.cc-accounts.plist").read_bytes())
         self.assertEqual(plist["ProgramArguments"], ["/usr/bin/python3", "-I", str(self.app / "acct"), "watch"])
         self.assertEqual(self.where.statusline.read_bytes(), b"#!/bin/bash\necho from the copy\n")
-        self.assertEqual((self.where.skills_dir / "usage" / "SKILL.md").read_text(), "from the copy\n")
+        self.assertEqual((self.where.skills_dir / "acct" / "SKILL.md").read_text(), "from the copy\n")
 
     def test_a_second_run_replaces_the_copy_as_a_whole(self):
         repo = self.fake_repo()
@@ -836,9 +836,9 @@ class CopyTests(InstallTestCase):
         self.assertEqual(sorted(e.name for e in self.p.home.iterdir() if e.name.startswith("app")), ["app"])
 
     def test_the_copy_is_private_and_the_bar_and_the_skills_keep_their_modes(self):
-        (self.where.skills_dir / "usage").mkdir(parents=True)
-        (self.where.skills_dir / "usage" / "notes.md").write_text("the owner's notes\n")
-        (self.where.skills_dir / "usage" / "notes.md").chmod(0o600)
+        (self.where.skills_dir / "acct").mkdir(parents=True)
+        (self.where.skills_dir / "acct" / "notes.md").write_text("the owner's notes\n")
+        (self.where.skills_dir / "acct" / "notes.md").chmod(0o600)
         self.ok()
         wrong = {}
         for path in [self.app] + sorted(self.app.rglob("*")):
@@ -853,7 +853,7 @@ class CopyTests(InstallTestCase):
             for relative in [Path(".")] + sorted(f.relative_to(own) for f in own.rglob("*")):
                 path = self.where.skills_dir / name / relative
                 self.assertEqual(mode_of(path), 0o755 if path.is_dir() else 0o644, str(path))
-        self.assertEqual(mode_of(self.where.skills_dir / "usage" / "notes.md"), 0o600)    # not the tool's file
+        self.assertEqual(mode_of(self.where.skills_dir / "acct" / "notes.md"), 0o600)     # not the tool's file
         self.assertEqual(os.path.realpath(str(self.where.bin_link)), os.path.realpath(str(self.app / "acct")))
         self.assertTrue(os.access(str(self.where.bin_link), os.X_OK))
 
@@ -1112,23 +1112,75 @@ Run `acct <the user's arguments>` with the Bash tool and show the output unchang
 
 
 class SkillTests(InstallTestCase):
-    def test_the_skill_files_of_the_repository_are_the_agreed_ones(self):
-        self.assertEqual((install.REPO / "skills" / "usage" / "SKILL.md").read_text(encoding="utf-8"), SKILL_USAGE)
+    def put_usage_skill(self, text=SKILL_USAGE):
+        (self.where.skills_dir / "usage").mkdir(parents=True)
+        (self.where.skills_dir / "usage" / "SKILL.md").write_text(text, encoding="utf-8")
+
+    def test_the_skill_file_of_the_repository_is_the_agreed_one(self):
+        self.assertEqual(install.SKILLS, ("acct",))
+        self.assertEqual(sorted(e.name for e in (install.REPO / "skills").iterdir()), ["acct"])
         self.assertEqual((install.REPO / "skills" / "acct" / "SKILL.md").read_text(encoding="utf-8"), SKILL_ACCT)
 
-    def test_both_skill_folders_are_copied(self):
+    def test_only_the_acct_skill_is_copied_and_no_usage_skill(self):
+        # `/usage` stays Claude Code's own command: the tool brings no skill of that name
         self.ok()
-        self.assertEqual((self.where.skills_dir / "usage" / "SKILL.md").read_text(encoding="utf-8"), SKILL_USAGE)
         self.assertEqual((self.where.skills_dir / "acct" / "SKILL.md").read_text(encoding="utf-8"), SKILL_ACCT)
+        self.assertFalse((self.where.skills_dir / "usage").exists())
+        self.assertFalse((self.app / "skills" / "usage").exists())
 
-    def test_existing_skills_are_copied_over_and_others_are_left(self):
-        (self.where.skills_dir / "usage").mkdir(parents=True)
-        (self.where.skills_dir / "usage" / "SKILL.md").write_text("old\n")
+    def test_an_existing_skill_is_copied_over_and_others_are_left(self):
+        (self.where.skills_dir / "acct").mkdir(parents=True)
+        (self.where.skills_dir / "acct" / "SKILL.md").write_text("old\n")
         (self.where.skills_dir / "mine").mkdir()
         (self.where.skills_dir / "mine" / "SKILL.md").write_text("mine\n")
         self.ok()
-        self.assertEqual((self.where.skills_dir / "usage" / "SKILL.md").read_text(encoding="utf-8"), SKILL_USAGE)
+        self.assertEqual((self.where.skills_dir / "acct" / "SKILL.md").read_text(encoding="utf-8"), SKILL_ACCT)
         self.assertEqual((self.where.skills_dir / "mine" / "SKILL.md").read_text(), "mine\n")
+
+    def test_the_usage_skill_an_earlier_install_brought_is_taken_away(self):
+        self.assertEqual(install.RETIRED_SKILLS, {"usage": SKILL_USAGE})
+        self.put_usage_skill()
+        lines = self.ok()
+        self.assertFalse((self.where.skills_dir / "usage").exists())
+        self.assertIn("     removed the earlier usage skill of the tool (%s)" % (self.where.skills_dir / "usage"), lines)
+        self.assertEqual(self.step(lines, 7), "7. skill acct copied to %s" % self.where.skills_dir)
+        self.assertFalse([l for l in self.ok() if "earlier usage skill" in l])            # nothing the second time
+
+    def test_a_usage_skill_that_is_not_the_tools_text_is_left_alone(self):
+        self.put_usage_skill(SKILL_USAGE + "my own line\n")
+        lines = self.ok()
+        self.assertEqual((self.where.skills_dir / "usage" / "SKILL.md").read_text(encoding="utf-8"),
+                         SKILL_USAGE + "my own line\n")
+        self.assertFalse([l for l in lines if "earlier usage skill" in l], lines)
+
+    def test_the_owners_other_files_in_the_usage_folder_stay(self):
+        self.put_usage_skill()
+        (self.where.skills_dir / "usage" / "notes.md").write_text("the owner's notes\n")
+        lines = self.ok()
+        self.assertFalse((self.where.skills_dir / "usage" / "SKILL.md").exists())
+        self.assertEqual((self.where.skills_dir / "usage" / "notes.md").read_text(), "the owner's notes\n")
+        self.assertIn("     removed the earlier usage skill of the tool from %s; the other files stay"
+                      % (self.where.skills_dir / "usage"), lines)
+
+    def test_a_usage_skill_that_cannot_be_removed_is_said_and_the_install_goes_on(self):
+        self.put_usage_skill()
+        (self.where.skills_dir / "usage").chmod(0o500)
+        self.addCleanup((self.where.skills_dir / "usage").chmod, 0o700)
+        code, lines = self.go()
+        self.assertEqual(code, 1, lines)
+        self.assertTrue(any(l.startswith("     could not remove the earlier usage skill of the tool (%s): "
+                                         % (self.where.skills_dir / "usage")) for l in lines), lines)
+        self.assertTrue(self.step(lines, 8).startswith("8. launch agent"), lines)
+
+    def test_a_linked_usage_folder_is_left_alone(self):
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "SKILL.md").write_text(SKILL_USAGE, encoding="utf-8")
+        self.where.skills_dir.mkdir(parents=True, exist_ok=True)
+        (self.where.skills_dir / "usage").symlink_to(elsewhere)
+        self.ok()
+        self.assertTrue((elsewhere / "SKILL.md").is_file())
+        self.assertTrue((self.where.skills_dir / "usage").is_symlink())
 
 
 # ------------------------------------------------------------------------------- step 8: launch agent
@@ -1282,7 +1334,6 @@ class UninstallTests(InstallTestCase):
         self.assertEqual(code, 0, lines)
         self.assertFalse((self.where.launch_agents / "com.dmytro.cc-accounts.plist").exists())
         self.assertFalse(self.where.bin_link.is_symlink() or self.where.bin_link.exists())
-        self.assertFalse((self.where.skills_dir / "usage").exists())
         self.assertFalse((self.where.skills_dir / "acct").exists())
         self.assertEqual(self.kc.items, items)
         self.assertEqual([op for op in self.kc.ops if op[0] == "delete"], deletes)
@@ -1314,24 +1365,34 @@ class UninstallTests(InstallTestCase):
         self.assertIn("the program copy in %s was kept: the launch agent file is still there" % self.app, lines)
         self.assertNotIn("removed %s" % self.app, lines)
         self.assertFalse(os.path.lexists(str(self.where.bin_link)))         # the rest is done as before
-        self.assertFalse((self.where.skills_dir / "usage").exists())
+        self.assertFalse((self.where.skills_dir / "acct").exists())
         self.assertIn("parked logins and settings are kept in the Keychain (service cc-accounts) and %s"
                       % self.p.home, lines)
 
     def test_uninstall_removes_only_the_skill_files_the_program_has(self):
         self.ok()
-        (self.where.skills_dir / "usage" / "notes.md").write_text("the owner's notes\n")
-        (self.where.skills_dir / "usage" / "extra").mkdir()
-        (self.where.skills_dir / "usage" / "extra" / "more.md").write_text("more\n")
+        (self.where.skills_dir / "acct" / "notes.md").write_text("the owner's notes\n")
+        (self.where.skills_dir / "acct" / "extra").mkdir()
+        (self.where.skills_dir / "acct" / "extra" / "more.md").write_text("more\n")
         code, lines = self.take_down()
         self.assertEqual(code, 0, lines)
-        self.assertFalse((self.where.skills_dir / "usage" / "SKILL.md").exists())
-        self.assertEqual((self.where.skills_dir / "usage" / "notes.md").read_text(), "the owner's notes\n")
-        self.assertEqual((self.where.skills_dir / "usage" / "extra" / "more.md").read_text(), "more\n")
-        self.assertFalse((self.where.skills_dir / "acct").exists())          # nothing else was in it
-        self.assertIn("removed %s" % (self.where.skills_dir / "acct"), lines)
+        self.assertFalse((self.where.skills_dir / "acct" / "SKILL.md").exists())
+        self.assertEqual((self.where.skills_dir / "acct" / "notes.md").read_text(), "the owner's notes\n")
+        self.assertEqual((self.where.skills_dir / "acct" / "extra" / "more.md").read_text(), "more\n")
         self.assertIn("removed the files of the tool from %s; the other files stay"
-                      % (self.where.skills_dir / "usage"), lines)
+                      % (self.where.skills_dir / "acct"), lines)
+
+    def test_uninstall_also_takes_away_a_usage_skill_an_earlier_install_brought(self):
+        self.ok()
+        (self.where.skills_dir / "usage").mkdir()
+        (self.where.skills_dir / "usage" / "SKILL.md").write_text(SKILL_USAGE, encoding="utf-8")
+        (self.where.skills_dir / "mine").mkdir()
+        (self.where.skills_dir / "mine" / "SKILL.md").write_text("mine\n")
+        code, lines = self.take_down()
+        self.assertEqual(code, 0, lines)
+        self.assertFalse((self.where.skills_dir / "usage").exists())
+        self.assertIn("removed the earlier usage skill of the tool (%s)" % (self.where.skills_dir / "usage"), lines)
+        self.assertEqual((self.where.skills_dir / "mine" / "SKILL.md").read_text(), "mine\n")
 
     def test_uninstall_rewrites_the_accounts_file_with_the_account_lines_only(self):
         self.ok()

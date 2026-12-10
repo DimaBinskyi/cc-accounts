@@ -554,8 +554,8 @@ COMMANDS: Dict[str, Command] = {
     "watch": Command(_watch, "watch", "run the watcher (what the launch agent runs)"),
     "tick": Command(_tick, "tick", "run one round of the watcher and print what it did"),
     "install": Command(_install, "install", "copy the program to the home folder and set up the watcher, status "
-                                            "bar, skills and acct link from that copy"),
-    "uninstall": Command(_uninstall, "uninstall", "remove the watcher, skills, acct link and the copy (logins stay "
+                                            "bar, skill and acct link from that copy"),
+    "uninstall": Command(_uninstall, "uninstall", "remove the watcher, skill, acct link and the copy (logins stay "
                                                   "parked)"),
     "help": Command(_help, "help", "this list"),
 }

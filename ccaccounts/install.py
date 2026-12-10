@@ -13,7 +13,8 @@ the copy of the program is made again and the launch agent is loaded again.
     5  the `acct` link to the copy's launcher
     6  the status bar from the copy and its test run (a failing test puts the earlier files back and stops the
        install); then a read-only look at the status line's `refreshInterval`
-    7  the two skills from the copy
+    7  the `acct` skill from the copy; the `usage` skill the tool brought before is taken away again
+       (`/usage` is Claude Code's own command)
     8  the launch agent that runs the copy's `acct watch`
 
 A step that fails prints why and the install goes on with the next one, then ends with exit code 1; a failed
@@ -47,7 +48,16 @@ SPIKE_SERVICE = "cc-accounts-spike"
 SPIKE_ORDER = ("kz", "pers")                       # migrated first, in this order
 SPIKE_LABELS = {"kz": "Team", "pers": "Max"}
 AGENT_LABEL = "com.dmytro.cc-accounts"
-SKILLS = ("usage", "acct")
+SKILLS = ("acct",)
+# A skill the tool brought earlier and no longer does (the owner wants Claude Code's own `/usage` back):
+# install and uninstall take its file away again, but only while it still holds exactly this text.
+RETIRED_SKILLS = {"usage": """---
+name: usage
+description: Show the limits of every Claude account on this Mac and the last account switches. Use when the user types /usage or asks how much of their limits is left.
+---
+
+Run `acct usage` with the Bash tool and show its output unchanged in a code block. Add nothing.
+"""}
 APP = "app"                                        # the copy of the program under Paths.home
 COPIED = ("ccaccounts", "acct", "statusline", "skills")     # what the copy holds (no __pycache__)
 APP_DIR_MODE, APP_FILE_MODE = 0o700, 0o600         # inside the copy: private
@@ -532,6 +542,36 @@ def _copy_skill(source: Path, target: Path) -> None:
         os.chmod(str(target / path.relative_to(source)), SKILL_DIR_MODE if path.is_dir() else SKILL_FILE_MODE)
 
 
+def _retire_skill(folder: Path, text: str) -> Optional[str]:
+    """Take away the SKILL.md of a skill the tool no longer brings, when it still holds exactly `text` (the
+    tool's own file, not one the owner wrote or changed), and the folder when nothing else is in it. Returns
+    the line to print, or None when nothing of the tool's was there. Raises OSError."""
+    file = folder / "SKILL.md"
+    if folder.is_symlink() or file.is_symlink() or not file.is_file():
+        return None
+    if file.read_bytes() != text.encode("utf-8"):
+        return None
+    file.unlink()
+    if any(folder.iterdir()):
+        return "removed the earlier %s skill of the tool from %s; the other files stay" % (folder.name, folder)
+    folder.rmdir()
+    return "removed the earlier %s skill of the tool (%s)" % (folder.name, folder)
+
+
+def _retire_skills(where: Where, say, indent: str = "") -> bool:
+    ok = True
+    for name, text in RETIRED_SKILLS.items():
+        folder = where.skills_dir / name
+        try:
+            line = _retire_skill(folder, text)
+        except OSError as error:
+            ok = False
+            line = "could not remove the earlier %s skill of the tool (%s): %s" % (name, folder, _why(error))
+        if line:
+            say(indent + line)
+    return ok
+
+
 def _skills(p: Paths, where: Where, say) -> bool:
     try:
         where.skills_dir.mkdir(parents=True, exist_ok=True)
@@ -540,8 +580,9 @@ def _skills(p: Paths, where: Where, say) -> bool:
     except OSError as error:
         say("7. the skills could not be copied to %s: %s" % (where.skills_dir, _why(error)))
         return False
-    say("7. skills %s copied to %s" % (" and ".join(SKILLS), where.skills_dir))
-    return True
+    say("7. %s %s copied to %s" % ("skill" if len(SKILLS) == 1 else "skills", " and ".join(SKILLS),
+                                   where.skills_dir))
+    return _retire_skills(where, say, "     ")
 
 
 # --------------------------------------------------------------------------- step 8: the launch agent
@@ -693,10 +734,10 @@ def _accounts_only(p: Paths, say) -> bool:
 
 def uninstall(p: Paths, where: Where, out, *, run: Callable = subprocess.run) -> int:
     """Boot the launch agent out and remove it, the `acct` link (only a link into the copy or this
-    repository), the files of the two skills, and the copy of the program; then rewrite the status bar's
-    accounts file without marks. A launch agent file that could not be removed keeps the copy too: launchd
-    would otherwise restart a program that is gone every few seconds. Parked logins and settings stay: this
-    takes no keychain. Returns 0, or 1 when something could not be removed."""
+    repository), the files of the tool's skill (and of one it brought earlier), and the copy of the program;
+    then rewrite the status bar's accounts file without marks. A launch agent file that could not be removed
+    keeps the copy too: launchd would otherwise restart a program that is gone every few seconds. Parked
+    logins and settings stay: this takes no keychain. Returns 0, or 1 when something could not be removed."""
     def say(text: str) -> None:
         print(text, file=out)
 
@@ -730,6 +771,7 @@ def uninstall(p: Paths, where: Where, out, *, run: Callable = subprocess.run) ->
         except OSError as error:
             ok = False
             say("could not remove %s: %s" % (folder, _why(error)))
+    ok = _retire_skills(where, say) and ok
     app = app_dir(p)
     try:
         if app.is_dir() and not app.is_symlink():

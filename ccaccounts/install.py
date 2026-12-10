@@ -8,7 +8,8 @@ the copy of the program is made again and the launch agent is loaded again.
     2  the spike's parked logins move into the tool's own Keychain items; then the signed-in login is adopted
     3  the absolute path of `claude` goes into the settings
     4  the program is copied to `<home>/app`: the installed tool runs from that copy, never from the working
-       tree, so editing the repository changes nothing until `acct install` runs again (ruling R30)
+       tree, so editing the repository changes nothing until `acct install` runs again (ruling R30); the copy
+       is private (folders 0700, files 0600, the launcher `acct` 0700)
     5  the `acct` link to the copy's launcher
     6  the status bar from the copy and its test run (a failing test puts the earlier files back and stops the
        install); then a read-only look at the status line's `refreshInterval`
@@ -49,6 +50,9 @@ AGENT_LABEL = "com.dmytro.cc-accounts"
 SKILLS = ("usage", "acct")
 APP = "app"                                        # the copy of the program under Paths.home
 COPIED = ("ccaccounts", "acct", "statusline", "skills")     # what the copy holds (no __pycache__)
+APP_DIR_MODE, APP_FILE_MODE = 0o700, 0o600         # inside the copy: private
+LAUNCHER_MODE = 0o700                              # the copy's `acct`, run through the link
+SKILL_DIR_MODE, SKILL_FILE_MODE = 0o755, 0o644     # the installed skills: the modes the repository's files have
 AGENT_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"      # then the folders of `claude`
 AGENT_UMASK = 0o077                                # launchd creates the agent's log file private
 REFRESH_LIMIT = 120                                # seconds; a longer status line refresh forgets stalled panes
@@ -306,6 +310,17 @@ def _fill(folder: Path) -> None:
             shutil.copy2(str(source), str(folder / name))
 
 
+def _make_private(folder: Path) -> None:
+    """`folder` and every folder in it APP_DIR_MODE, every file APP_FILE_MODE, the launcher LAUNCHER_MODE."""
+    os.chmod(str(folder), APP_DIR_MODE)
+    for root, dirs, files in os.walk(str(folder)):
+        for name in dirs:
+            os.chmod(os.path.join(root, name), APP_DIR_MODE)
+        for name in files:
+            os.chmod(os.path.join(root, name), APP_FILE_MODE)
+    os.chmod(str(folder / "acct"), LAUNCHER_MODE)
+
+
 def _copy_program(p: Paths, say) -> bool:
     """Step 4. Copy the program into a temporary folder beside `<home>/app`, then put it in place of the
     previous copy as a whole (the previous copy is moved aside, the new one renamed in, the previous one
@@ -317,6 +332,7 @@ def _copy_program(p: Paths, say) -> bool:
     try:
         fresh = Path(tempfile.mkdtemp(dir=str(p.home), prefix=APP + ".", suffix=".tmp"))
         _fill(fresh)
+        _make_private(fresh)
         if had_copy:
             old = fresh.with_suffix(".old")
             os.rename(str(app), str(old))
@@ -507,11 +523,20 @@ def _not_restored(failed: List[str], where: Where) -> str:
 
 # --------------------------------------------------------------------------- step 7: the skills
 
+def _copy_skill(source: Path, target: Path) -> None:
+    """Copy the skill folder `source` over `target`. The skill's own folders and files get SKILL_DIR_MODE
+    and SKILL_FILE_MODE, not the private modes of the copy they come from; other files in `target` stay
+    as they are."""
+    shutil.copytree(str(source), str(target), dirs_exist_ok=True)
+    for path in [source] + sorted(source.rglob("*")):
+        os.chmod(str(target / path.relative_to(source)), SKILL_DIR_MODE if path.is_dir() else SKILL_FILE_MODE)
+
+
 def _skills(p: Paths, where: Where, say) -> bool:
     try:
         where.skills_dir.mkdir(parents=True, exist_ok=True)
         for name in SKILLS:
-            shutil.copytree(str(app_dir(p) / "skills" / name), str(where.skills_dir / name), dirs_exist_ok=True)
+            _copy_skill(app_dir(p) / "skills" / name, where.skills_dir / name)
     except OSError as error:
         say("7. the skills could not be copied to %s: %s" % (where.skills_dir, _why(error)))
         return False
@@ -669,20 +694,23 @@ def _accounts_only(p: Paths, say) -> bool:
 def uninstall(p: Paths, where: Where, out, *, run: Callable = subprocess.run) -> int:
     """Boot the launch agent out and remove it, the `acct` link (only a link into the copy or this
     repository), the files of the two skills, and the copy of the program; then rewrite the status bar's
-    accounts file without marks. Parked logins and settings stay: this takes no keychain. Returns 0, or 1
-    when something could not be removed."""
+    accounts file without marks. A launch agent file that could not be removed keeps the copy too: launchd
+    would otherwise restart a program that is gone every few seconds. Parked logins and settings stay: this
+    takes no keychain. Returns 0, or 1 when something could not be removed."""
     def say(text: str) -> None:
         print(text, file=out)
 
     ok = True
     _launchctl(run, ["bootout", "gui/%d/%s" % (os.getuid(), AGENT_LABEL)])      # fails when it was not loaded: fine
     plist = where.launch_agents / (AGENT_LABEL + ".plist")
+    agent_left = False
     try:
         if plist.exists():
             plist.unlink()
             say("launch agent removed")
     except OSError as error:
         ok = False
+        agent_left = True
         say("could not remove %s: %s" % (plist, _why(error)))
     try:
         if _is_ours(p, where.bin_link):
@@ -705,8 +733,11 @@ def uninstall(p: Paths, where: Where, out, *, run: Callable = subprocess.run) ->
     app = app_dir(p)
     try:
         if app.is_dir() and not app.is_symlink():
-            shutil.rmtree(str(app))
-            say("removed %s" % app)
+            if agent_left:
+                say("the program copy in %s was kept: the launch agent file is still there" % app)
+            else:
+                shutil.rmtree(str(app))
+                say("removed %s" % app)
     except OSError as error:
         ok = False
         say("could not remove %s: %s" % (app, _why(error)))

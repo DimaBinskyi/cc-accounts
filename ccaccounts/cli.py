@@ -131,8 +131,10 @@ def _forget_relogin(st: State, name: str) -> None:
 def _take_by_hand(ctx: Ctx, work: Work, account: Account, release_lock: bool) -> None:
     """`use` and `lock`: park a login made by hand (with the books the watcher keeps for one), switch to
     `account` (the owner's choice, so at a wall and holding back), then drop what the tool last knew
-    about it and look at it afresh. With `release_lock` (`use`), a lock held on another account ends
-    once the switch is done (ruling R26) and that is said after the result line."""
+    about it and look at it afresh. A hand login of another account than the locked one ends the lock
+    as soon as it is adopted, before the switch (ruling R26, as the watcher does): `_changing` saves
+    that even when the switch then fails. Otherwise, with `release_lock` (`use`), a lock held on
+    another account ends once the switch is done and that is said after the result line."""
     held = work.s.lock
     previous = work.st.active
     adopted = swap.adopt_live(ctx.p, ctx.kc, work.s, work.st, work.now)
@@ -141,6 +143,10 @@ def _take_by_hand(ctx: Ctx, work: Work, account: Account, release_lock: bool) ->
         swap.record_hand_login(ctx.p, work.s, work.st, name, previous, work.now)
         if kind == "added":
             ctx.say("new account %s added last: it is the login signed in by hand" % name)
+        if held and held != name:
+            work.s.lock = None
+            ctx.say("lock on %s released" % held)
+            held = None                               # released and said: not again below
     done = swap.switch_to(ctx.p, ctx.kc, work.s, work.st, account.name, "manual", work.now,
                           at_wall=True, sleep=ctx.sleep, clock=ctx.now)
     if done.get("noop"):

@@ -39,8 +39,9 @@ Keys of `State.notified` (value: epoch seconds when set). "Once" always means on
                                         after 300 s, so a notice that keeps failing is logged that often
 
 A once-only key is set only when its notification went out: a failed one is tried again on the next
-tick. `State.failed_sends` counts the notifications that failed in a row; from three on, the status
-bar's note says "cmux unreachable" until one goes out or a pane answers.
+tick. `State.failed_sends` counts the notifications that failed in a row and stops at three (so a
+closed cmux does not rewrite the state file every tick); from three on, the status bar's note says
+"cmux unreachable" until one goes out or a pane answers.
 
 With automatic switching off (`Settings.auto`) nothing is queued and nothing is typed (Ruling R24);
 adopting a hand login, parking a renewed login, the notifications and the status bar file go on.
@@ -354,9 +355,14 @@ class _Tick:
         return sent
 
     def cmux_reached(self, reached: bool) -> None:
+        """The count stops rising at store.CMUX_UNREACHABLE_AFTER: while cmux stays closed the state
+        stays as loaded, so it is not saved on every tick."""
         count = self.st.failed_sends
         count = count if isinstance(count, int) and not isinstance(count, bool) else 0
-        self.st.failed_sends = 0 if reached else count + 1
+        if reached:
+            self.st.failed_sends = 0
+        elif count < store.CMUX_UNREACHABLE_AFTER:
+            self.st.failed_sends = count + 1
 
     def notify(self, body: str) -> bool:
         sent = self.send(body)

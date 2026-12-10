@@ -1290,6 +1290,27 @@ class NotifyFailureTests(WatcherTestCase):
         self.assertNotIn("cmux unreachable", self.p.bar_conf.read_text())
         self.assertEqual(self.state().failed_sends, 0)
 
+    def test_the_failed_sends_stop_counting_at_the_threshold_so_the_state_file_is_left_alone(self):
+        state_file = self.p.home / store.STATE_FILE
+        tried = 0
+        with mock.patch.object(store, "save_state", wraps=store.save_state) as save_state:
+            for n in range(20):
+                self.tick(NOW + 5 * n, cmux=self.broken)
+                self.assertGreater(len(self.broken.notes()), tried, "tick %d tried no notice" % (n + 1))
+                tried = len(self.broken.notes())
+                if n + 1 == store.CMUX_UNREACHABLE_AFTER:
+                    self.assertEqual(self.state().failed_sends, store.CMUX_UNREACHABLE_AFTER)
+                    saves = save_state.call_count
+                    content, mtime = state_file.read_bytes(), os.stat(state_file).st_mtime_ns
+            self.assertEqual(save_state.call_count, saves, "the state was saved after the threshold")
+        self.assertEqual(self.state().failed_sends, store.CMUX_UNREACHABLE_AFTER)
+        self.assertTrue(state_file.read_bytes() == content, "the state file changed after the threshold")
+        self.assertEqual(os.stat(state_file).st_mtime_ns, mtime)
+        self.assertIn("@|cmux unreachable\n", self.p.bar_conf.read_text())
+        self.tick(NOW + 100)                                         # the first send that goes out
+        self.assertEqual(self.state().failed_sends, 0)
+        self.assertNotIn("cmux unreachable", self.p.bar_conf.read_text())
+
     def test_a_pane_that_answers_clears_cmux_unreachable(self):
         self.edit_state(lambda st: setattr(st, "failed_sends", 5))
         self.tick(NOW)                                               # the login notice goes out

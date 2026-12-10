@@ -665,6 +665,45 @@ class UseTests(CliTestCase):
         self.assertEqual(self.ok("lock", "pers"), "now on pers\nlocked on pers\n")
         self.assertEqual((self.settings().lock, self.state().active), ("pers", "pers"))
 
+    def sign_in_to_pers_by_hand(self):
+        """kz is locked and in use; the owner signs in to pers by hand (the watcher has not seen it yet)."""
+        self.edit_settings(lambda s: setattr(s, "lock", "kz"))
+        self.kc.items[LIVE] = {"claudeAiOauth": login(PERS, "pers-hand", PERS_ENDS, sub="max")}
+        self.write_claude_json({"oauthAccount": PERS_ID})
+
+    def test_a_hand_login_adopted_by_use_releases_the_lock_even_when_the_switch_then_fails(self):
+        self.sign_in_to_pers_by_hand()
+        with mock.patch.object(swap, "switch_to", side_effect=SwapError("the swap did not happen", retry=False)):
+            code, out, err = self.acct("use", "kz")
+        self.assertEqual((code, err), (1, "the swap did not happen\n"))
+        self.assertEqual(out, "lock on kz released\n")
+        self.assertIsNone(self.settings().lock)
+        self.assertEqual(self.state().active, "pers")
+        self.assertNotIn("🔒", "".join(self.bar_conf_lines()))
+
+    def test_a_hand_login_adopted_by_lock_releases_the_old_lock_even_when_the_switch_then_fails(self):
+        self.sign_in_to_pers_by_hand()
+        with mock.patch.object(swap, "switch_to", side_effect=SwapError("the swap did not happen", retry=False)):
+            code, out, err = self.acct("lock", "kz")
+        self.assertEqual((code, err), (1, "the swap did not happen\n"))
+        self.assertEqual(out, "lock on kz released\n")
+        self.assertEqual((self.settings().lock, self.state().active), (None, "pers"))
+
+    def test_a_hand_login_adopted_by_use_says_the_lock_is_released_once(self):
+        self.sign_in_to_pers_by_hand()
+        self.assertEqual(self.ok("use", "pers"), "lock on kz released\nalready on pers\n")
+        self.assertEqual((self.settings().lock, self.state().active), (None, "pers"))
+        self.sign_in_to_pers_by_hand()
+        self.edit_state(lambda st: setattr(st, "active", "kz"))
+        self.assertEqual(self.ok("use", "kz"), "lock on kz released\nnow on kz\n")
+        self.assertEqual((self.settings().lock, self.state().active, self.live_uuid()), (None, "kz", KZ))
+
+    def test_a_hand_login_of_the_locked_account_keeps_the_lock(self):
+        self.edit_settings(lambda s: setattr(s, "lock", "kz"))
+        self.edit_state(lambda st: setattr(st, "active", "pers"))      # kz was signed in by hand
+        self.assertEqual(self.ok("use", "kz"), "already on kz\n")
+        self.assertEqual(self.settings().lock, "kz")
+
     # --- the bookkeeping of a hand login and of "already on"
 
     def add_session_reading(self, sid="s1", reading="45 1796850000 8 1797000000"):

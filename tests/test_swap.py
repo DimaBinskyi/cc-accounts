@@ -546,6 +546,82 @@ class SwitchTests(SwapTestCase):
         self.failed_switch()
         self.assertEqual(self.kc.writes(), [(PARK_SERVICE, KZ), LIVE, LIVE])
 
+    # --- the restore finds a login Claude Code renewed meanwhile (both tokens change: older copies are dead)
+
+    def live_write_fails_after(self, renewed, kz_park_fails=False):
+        """Step 9 fails, and by then a session has put `renewed` into the live item. With
+        `kz_park_fails`, every write of kz's parked item after the first (step 7) fails too."""
+        def hook(service, account, n):
+            if (service, account, n) == (LIVE_SERVICE, USER, 1):
+                self.kc.items[LIVE]["claudeAiOauth"] = renewed
+                raise KeychainError("writing keychain service %r failed (simulated)" % service)
+            if kz_park_fails and (service, account) == (PARK_SERVICE, KZ) and n > 1:
+                raise KeychainError("writing keychain service %r failed (simulated)" % service)
+        self.kc.before_write = hook
+
+    def test_a_renewed_login_of_the_account_left_stays_live_and_is_parked_when_the_live_write_fails(self):
+        renewed = login(KZ, "kz-renewed")
+        self.live_write_fails_after(renewed)
+        json_before = self.p.claude_json.read_bytes()
+        st_before = copy.deepcopy(self.st)
+        error = self.failed_switch()
+        self.assertFalse(error.retry)
+        self.assertNotIn("could not be parked", str(error))
+        self.assertNotIn(SECRET, failure_text(error))
+        self.assertSame(self.live(), {"claudeAiOauth": renewed, "mcpOAuth": MCP},
+                        "the renewed kz login was overwritten with the dead one")
+        self.assertSame(self.parked(KZ)["claudeAiOauth"], renewed, "parked kz does not hold the renewed login")
+        self.assertEqual(self.parked(KZ)["oauthAccount"], KZ_ID)
+        self.assertEqual(self.kc.writes(), [(PARK_SERVICE, KZ), LIVE, (PARK_SERVICE, KZ)])   # no live write back
+        self.assertTrue(self.p.claude_json.read_bytes() == json_before)
+        self.assertEqual(self.st, st_before)
+        self.assertFalse((self.p.home / store.SWITCH_LOG_FILE).exists())
+
+    def test_a_renewed_login_of_the_account_left_stays_live_and_its_identity_goes_back_when_the_identity_fails(self):
+        renewed = login(KZ, "kz-renewed")
+
+        def kz_session(seconds):
+            # A kz session renews its login over the new one, and something keeps putting a third
+            # identity into .claude.json: only the restore can bring KZ_ID back.
+            if seconds == swap.IDENTITY_SETTLE:
+                if self.sleeps.count(swap.IDENTITY_SETTLE) == 1:
+                    self.kc.items[LIVE]["claudeAiOauth"] = renewed
+                self.write_claude_json(dict(self.claude_json(), oauthAccount=NEW_ID))
+        self.sleep_hook = kz_session
+        error = self.failed_switch(reason="wall", at_wall=True)
+        self.assertFalse(error.retry)
+        self.assertIn("previous login and identity are back in place", str(error))
+        self.assertSame(self.live(), {"claudeAiOauth": renewed, "mcpOAuth": MCP},
+                        "the renewed kz login was overwritten with the dead one")
+        self.assertSame(self.parked(KZ)["claudeAiOauth"], renewed, "parked kz does not hold the renewed login")
+        self.assertEqual(self.parked(KZ)["oauthAccount"], KZ_ID)
+        self.assertEqual(self.kc.writes(), [(PARK_SERVICE, KZ), LIVE, (PARK_SERVICE, KZ)])
+        self.assertEqual(self.claude_json()["oauthAccount"], KZ_ID)
+
+    def test_a_renewed_login_of_the_account_left_that_cannot_be_parked_is_said_and_stays_live(self):
+        renewed = login(KZ, "kz-renewed")
+        self.live_write_fails_after(renewed, kz_park_fails=True)
+        error = self.failed_switch()
+        self.assertFalse(error.retry)
+        self.assertIn("previous login is back in place", str(error))
+        self.assertIn("could not be parked", str(error))
+        self.assertNotIn("restoring", str(error))
+        self.assertNotIn(SECRET, failure_text(error))
+        self.assertSame(self.live(), {"claudeAiOauth": renewed, "mcpOAuth": MCP},
+                        "the renewed kz login was overwritten with the dead one")
+        self.assertEqual(self.kc.writes(), [(PARK_SERVICE, KZ), LIVE, (PARK_SERVICE, KZ)])
+
+    def test_a_renewed_login_of_the_target_found_after_a_failed_live_write_is_parked_and_the_previous_put_back(self):
+        renewed = login(PERS, "pers-renewed")
+        self.live_write_fails_after(renewed)
+        error = self.failed_switch()
+        self.assertFalse(error.retry)
+        self.assertNotIn("could not be parked", str(error))
+        self.assertSame(self.parked(PERS)["claudeAiOauth"], renewed, "the renewed pers login was lost")
+        self.assertEqual(self.parked(PERS)["oauthAccount"], PERS_ID)
+        self.assertSame(self.live(), {"claudeAiOauth": self.kz_login, "mcpOAuth": MCP}, "live not restored")
+        self.assertEqual(self.kc.writes(), [(PARK_SERVICE, KZ), LIVE, (PARK_SERVICE, PERS), LIVE])
+
     def test_identity_restore_removes_an_identity_that_was_not_there(self):
         data = dict(self.claude_json_data)
         del data["oauthAccount"]
@@ -775,6 +851,24 @@ class WriteLiveTests(SwapTestCase):
                 self.assertFalse(caught.exception.retry)
                 self.assertUnchanged(before)
                 self.assertNoKeychainWrites()
+
+    def test_a_failed_write_of_a_login_of_the_same_account_restores_as_before(self):
+        # `acct login` writes a fresh login of the account signed in. A third login of that account
+        # found by the restore belongs to the account written: it is parked (`_keep_renewed`) and the
+        # previous login goes back, as before; it is not treated as a renewal of the account left.
+        fresh, renewed = login(KZ, "kz-fresh"), login(KZ, "kz-renewed")
+
+        def hook(service, account, n):
+            if (service, account, n) == (LIVE_SERVICE, USER, 1):
+                self.kc.items[LIVE]["claudeAiOauth"] = renewed
+                raise KeychainError("writing keychain service %r failed (simulated)" % service)
+        self.kc.before_write = hook
+        with self.assertRaises(SwapError) as caught:
+            swap.write_live(self.p, self.kc, fresh, KZ_ID, sleep=self.sleep)
+        self.assertFalse(caught.exception.retry)
+        self.assertSame(self.parked(KZ)["claudeAiOauth"], renewed, "the third kz login was not parked")
+        self.assertSame(self.live(), {"claudeAiOauth": self.kz_login, "mcpOAuth": MCP}, "live not restored")
+        self.assertEqual(self.kc.writes(), [LIVE, (PARK_SERVICE, KZ), LIVE])
 
     def test_write_live_refuses_overflow_item(self):
         self.kc.items[LIVE]["keychainOverflow"] = {"sections": 2}

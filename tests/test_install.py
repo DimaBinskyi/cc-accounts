@@ -835,6 +835,28 @@ class CopyTests(InstallTestCase):
         self.assertTrue((self.app / "acct").is_file())
         self.assertEqual(sorted(e.name for e in self.p.home.iterdir() if e.name.startswith("app")), ["app"])
 
+    def test_the_copy_is_private_and_the_bar_and_the_skills_keep_their_modes(self):
+        (self.where.skills_dir / "usage").mkdir(parents=True)
+        (self.where.skills_dir / "usage" / "notes.md").write_text("the owner's notes\n")
+        (self.where.skills_dir / "usage" / "notes.md").chmod(0o600)
+        self.ok()
+        wrong = {}
+        for path in [self.app] + sorted(self.app.rglob("*")):
+            expected = 0o700 if path.is_dir() or path == self.app / "acct" else 0o600
+            if mode_of(path) != expected:
+                wrong[str(path.relative_to(self.p.home))] = oct(mode_of(path))
+        self.assertEqual(wrong, {}, "modes inside <home>/app")
+        self.assertEqual(mode_of(self.where.statusline), 0o755)
+        self.assertEqual(mode_of(self.where.statusline_test), 0o755)
+        for name in install.SKILLS:
+            own = install.REPO / "skills" / name
+            for relative in [Path(".")] + sorted(f.relative_to(own) for f in own.rglob("*")):
+                path = self.where.skills_dir / name / relative
+                self.assertEqual(mode_of(path), 0o755 if path.is_dir() else 0o644, str(path))
+        self.assertEqual(mode_of(self.where.skills_dir / "usage" / "notes.md"), 0o600)    # not the tool's file
+        self.assertEqual(os.path.realpath(str(self.where.bin_link)), os.path.realpath(str(self.app / "acct")))
+        self.assertTrue(os.access(str(self.where.bin_link), os.X_OK))
+
     def test_nothing_is_written_into_the_repository(self):
         repo = self.fake_repo()
         before = files_under(repo)
@@ -1287,6 +1309,14 @@ class UninstallTests(InstallTestCase):
         self.assertNotIn("launch agent removed", lines)
         self.assertTrue(any(l.startswith("could not remove %s" % (self.where.launch_agents / "com.dmytro.cc-accounts.plist"))
                             for l in lines), lines)
+        # launchd would restart the watcher from the copy every 10 s: the copy stays while the plist does
+        self.assertTrue((self.app / "acct").is_file())
+        self.assertIn("the program copy in %s was kept: the launch agent file is still there" % self.app, lines)
+        self.assertNotIn("removed %s" % self.app, lines)
+        self.assertFalse(os.path.lexists(str(self.where.bin_link)))         # the rest is done as before
+        self.assertFalse((self.where.skills_dir / "usage").exists())
+        self.assertIn("parked logins and settings are kept in the Keychain (service cc-accounts) and %s"
+                      % self.p.home, lines)
 
     def test_uninstall_removes_only_the_skill_files_the_program_has(self):
         self.ok()

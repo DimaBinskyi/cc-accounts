@@ -240,6 +240,16 @@ def _read_live(p: Paths, kc) -> dict:
     return live
 
 
+def _park_quietly(kc, login: dict, identity: Any) -> bool:
+    """Park `login` with `identity` when that belongs to it (else with the identity already parked).
+    Returns False instead of raising when it could not be parked."""
+    try:
+        _write_parked(kc, login, identity if _matches(identity, login) else None)
+    except Exception:
+        return False
+    return True
+
+
 def _keep_renewed(kc, current: Any, previous_login: dict, written: dict, identity: Optional[dict]) -> bool:
     """Before the previous login goes back: when the live item now holds another login of the account
     this swap wrote (a session renewed it, which ends the one written), park it under that account.
@@ -248,29 +258,44 @@ def _keep_renewed(kc, current: Any, previous_login: dict, written: dict, identit
     if (login is None or login == written or login == previous_login or not _parkable(login)
             or login.get("accountUuid") != written.get("accountUuid")):
         return True
-    try:
-        _write_parked(kc, login, identity if _matches(identity, login) else None)
-    except Exception:
-        return False
-    return True
+    return _park_quietly(kc, login, identity)
+
+
+def _renewed_previous(current: Any, previous_login: dict, written: dict) -> Optional[dict]:
+    """The login in the live item when it is another login of the account being left (a session renewed
+    it, which ends `previous_login`) and not of the account written; else None."""
+    login = _login_of(current)
+    if login is None or login == previous_login or not _parkable(login):
+        return None
+    uuid = login["accountUuid"]
+    if uuid != previous_login.get("accountUuid") or uuid == written.get("accountUuid"):
+        return None
+    return login
 
 
 def _restore(p: Paths, kc, live: dict, previous_login: dict, identity_back: Any, sleep,
-             written: dict, written_identity: Optional[dict]) -> Tuple[bool, bool]:
+             written: dict, written_identity: Optional[dict]) -> Tuple[bool, bool, bool]:
     """Step 11: put the previous login back into the live item and, unless `identity_back` is
     _UNTOUCHED, that identity into .claude.json (the rest of the file stays as other programs left
-    it). A login of the new account renewed in the meantime is parked first (`_keep_renewed`).
-    Returns (everything was put back, the renewed login was kept or there was none)."""
-    restored = kept = True
+    it). A login of the new account renewed in the meantime is parked first (`_keep_renewed`). When
+    the live item holds a renewed login of the account being left, the previous login is dead: that
+    renewed login stays in the live item and is parked as the account's copy instead.
+    Returns (everything was put back, the new account's renewed login was kept or there was none,
+    the left account's renewed login was parked or there was none)."""
+    restored = kept = left_kept = True
     try:
         try:
             current = kc.read(LIVE_SERVICE, p.user)
         except KeychainError:
             current = None
         kept = _keep_renewed(kc, current, previous_login, written, written_identity)
-        item = dict(current if isinstance(current, dict) else live)
-        item["claudeAiOauth"] = previous_login
-        kc.write(LIVE_SERVICE, p.user, item)
+        renewed = _renewed_previous(current, previous_login, written)
+        if renewed is not None:
+            left_kept = _park_quietly(kc, renewed, identity_back)
+        else:
+            item = dict(current if isinstance(current, dict) else live)
+            item["claudeAiOauth"] = previous_login
+            kc.write(LIVE_SERVICE, p.user, item)
     except Exception:
         restored = False
     if identity_back is not _UNTOUCHED:
@@ -279,20 +304,23 @@ def _restore(p: Paths, kc, live: dict, previous_login: dict, identity_back: Any,
             _set_identity(p, identity_back)
         except Exception:
             restored = False
-    return restored, kept
+    return restored, kept, left_kept
 
 
 _RESTORE_FAILED = ("the switch failed and restoring the previous login also failed: Claude Code may be "
                    "signed in to the wrong account or to none")
 _RENEWAL_LOST = ("; the login Claude Code renewed for the new account meanwhile could not be parked: "
                  "sign that account in again (acct login)")
+_LEFT_RENEWAL_UNPARKED = ("; the login Claude Code renewed for the previous account meanwhile stays signed in "
+                          "but could not be parked: the watcher parks it while that account is in use")
 
 
 def _restore_or_raise(p: Paths, kc, live: dict, previous_login: dict, identity_back: Any, sleep,
                       written: dict, written_identity: Optional[dict], message: str) -> SwapError:
     """Run `_restore`; raise SwapError when it failed, else return the SwapError(message) to raise."""
-    restored, kept = _restore(p, kc, live, previous_login, identity_back, sleep, written, written_identity)
-    suffix = "" if kept else _RENEWAL_LOST
+    restored, kept, left_kept = _restore(p, kc, live, previous_login, identity_back, sleep, written,
+                                         written_identity)
+    suffix = ("" if kept else _RENEWAL_LOST) + ("" if left_kept else _LEFT_RENEWAL_UNPARKED)
     if not restored:
         raise SwapError(_RESTORE_FAILED + suffix, retry=False) from None
     return SwapError(message + suffix, retry=False)

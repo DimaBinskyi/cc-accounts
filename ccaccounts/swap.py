@@ -261,38 +261,39 @@ def _keep_renewed(kc, current: Any, previous_login: dict, written: dict, identit
     return _park_quietly(kc, login, identity)
 
 
-def _renewed_previous(current: Any, previous_login: dict, written: dict) -> Optional[dict]:
-    """The login in the live item when it is another login of the account being left (a session renewed
-    it, which ends `previous_login`) and not of the account written; else None."""
+def _newer_of_previous(current: Any, previous_login: dict) -> Optional[dict]:
+    """The login in the live item when it is another login of `previous_login`'s account (one a session
+    renewed, which ends the previous one, or, when that same account was written, the written one or a
+    renewal of it); else None."""
     login = _login_of(current)
     if login is None or login == previous_login or not _parkable(login):
         return None
-    uuid = login["accountUuid"]
-    if uuid != previous_login.get("accountUuid") or uuid == written.get("accountUuid"):
-        return None
-    return login
+    return login if login["accountUuid"] == previous_login.get("accountUuid") else None
 
 
 def _restore(p: Paths, kc, live: dict, previous_login: dict, identity_back: Any, sleep,
-             written: dict, written_identity: Optional[dict]) -> Tuple[bool, bool, bool]:
+             written: dict, written_identity: Optional[dict]) -> Tuple[bool, bool, Optional[bool]]:
     """Step 11: put the previous login back into the live item and, unless `identity_back` is
     _UNTOUCHED, that identity into .claude.json (the rest of the file stays as other programs left
-    it). A login of the new account renewed in the meantime is parked first (`_keep_renewed`). When
-    the live item holds a renewed login of the account being left, the previous login is dead: that
-    renewed login stays in the live item and is parked as the account's copy instead.
+    it). A login of the new account renewed in the meantime is parked first (`_keep_renewed`).
+    When the live item holds a newer login of the previous login's account (`_newer_of_previous`), the
+    previous login may be dead: that newer login stays in the live item and is parked, once, as the
+    account's copy instead (ruling R32 for a write of the same account).
     Returns (everything was put back, the new account's renewed login was kept or there was none,
-    the left account's renewed login was parked or there was none)."""
-    restored = kept = left_kept = True
+    None when the previous login was written back, else whether the newer login left live was parked)."""
+    restored = kept = True
+    newer_parked = None  # type: Optional[bool]
     try:
         try:
             current = kc.read(LIVE_SERVICE, p.user)
         except KeychainError:
             current = None
-        kept = _keep_renewed(kc, current, previous_login, written, written_identity)
-        renewed = _renewed_previous(current, previous_login, written)
-        if renewed is not None:
-            left_kept = _park_quietly(kc, renewed, identity_back)
+        newer = _newer_of_previous(current, previous_login)
+        if newer is not None:
+            identity = written_identity if _matches(written_identity, newer) else identity_back
+            newer_parked = _park_quietly(kc, newer, identity)
         else:
+            kept = _keep_renewed(kc, current, previous_login, written, written_identity)
             item = dict(current if isinstance(current, dict) else live)
             item["claudeAiOauth"] = previous_login
             kc.write(LIVE_SERVICE, p.user, item)
@@ -304,26 +305,33 @@ def _restore(p: Paths, kc, live: dict, previous_login: dict, identity_back: Any,
             _set_identity(p, identity_back)
         except Exception:
             restored = False
-    return restored, kept, left_kept
+    return restored, kept, newer_parked
 
 
 _RESTORE_FAILED = ("the switch failed and restoring the previous login also failed: Claude Code may be "
                    "signed in to the wrong account or to none")
 _RENEWAL_LOST = ("; the login Claude Code renewed for the new account meanwhile could not be parked: "
                  "sign that account in again (acct login)")
-_LEFT_RENEWAL_UNPARKED = ("; the login Claude Code renewed for the previous account meanwhile stays signed in "
-                          "but could not be parked: the watcher parks it while that account is in use")
+_PREVIOUS_BACK = ("the previous login is back in place", "the previous login and identity are back in place")
+_NEWER_KEPT = ("a newer login of the account signed in before is kept instead of the previous one",
+               "a newer login of the account signed in before is kept instead of the previous one, and the "
+               "previous identity is back")
+_NEWER_UNPARKED = ("; the newer login kept in place could not be parked: the watcher parks it while that "
+                   "account is in use")
 
 
 def _restore_or_raise(p: Paths, kc, live: dict, previous_login: dict, identity_back: Any, sleep,
-                      written: dict, written_identity: Optional[dict], message: str) -> SwapError:
-    """Run `_restore`; raise SwapError when it failed, else return the SwapError(message) to raise."""
-    restored, kept, left_kept = _restore(p, kc, live, previous_login, identity_back, sleep, written,
-                                         written_identity)
-    suffix = ("" if kept else _RENEWAL_LOST) + ("" if left_kept else _LEFT_RENEWAL_UNPARKED)
+                      written: dict, written_identity: Optional[dict], failure: str,
+                      identity_too: bool = False) -> SwapError:
+    """Run `_restore`; raise SwapError when it failed, else return the SwapError to raise: `failure`,
+    then what is in place now (with the identity when `identity_too`)."""
+    restored, kept, newer_parked = _restore(p, kc, live, previous_login, identity_back, sleep, written,
+                                            written_identity)
+    suffix = ("" if kept else _RENEWAL_LOST) + (_NEWER_UNPARKED if newer_parked is False else "")
     if not restored:
         raise SwapError(_RESTORE_FAILED + suffix, retry=False) from None
-    return SwapError(message + suffix, retry=False)
+    in_place = (_PREVIOUS_BACK if newer_parked is None else _NEWER_KEPT)[identity_too]
+    return SwapError(failure + "; " + in_place + suffix, retry=False)
 
 
 def write_live(p: Paths, kc, login: dict, identity: Optional[dict], sleep=time.sleep, *,
@@ -352,8 +360,7 @@ def write_live(p: Paths, kc, login: dict, identity: Optional[dict], sleep=time.s
         kc.write(LIVE_SERVICE, p.user, item)                                       # step 9
     except Exception:
         raise _restore_or_raise(p, kc, live, previous_login, _UNTOUCHED, sleep, login, identity,
-                                "Claude Code's keychain item could not be written; the previous login is "
-                                "back in place") from None
+                                "Claude Code's keychain item could not be written") from None
     if identity is None:
         return
     try:
@@ -361,11 +368,10 @@ def write_live(p: Paths, kc, login: dict, identity: Optional[dict], sleep=time.s
     except _IdentityFailed as failure:
         identity_back = previous_identity if failure.written else _UNTOUCHED
         if failure.kept_out:
-            message = "the new identity did not stay in .claude.json; the previous login and identity are back in place"
-        else:
-            message = "the new identity could not be written to .claude.json; the previous login is back in place"
+            raise _restore_or_raise(p, kc, live, previous_login, identity_back, sleep, login, identity,
+                                    "the new identity did not stay in .claude.json", identity_too=True) from None
         raise _restore_or_raise(p, kc, live, previous_login, identity_back, sleep, login, identity,
-                                message) from None
+                                "the new identity could not be written to .claude.json") from None
 
 
 # --------------------------------------------------------------------------- parking

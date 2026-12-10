@@ -566,7 +566,8 @@ class SwitchTests(SwapTestCase):
         st_before = copy.deepcopy(self.st)
         error = self.failed_switch()
         self.assertFalse(error.retry)
-        self.assertNotIn("could not be parked", str(error))
+        self.assertEqual(str(error), "Claude Code's keychain item could not be written; a newer login of the "
+                                     "account signed in before is kept instead of the previous one")
         self.assertNotIn(SECRET, failure_text(error))
         self.assertSame(self.live(), {"claudeAiOauth": renewed, "mcpOAuth": MCP},
                         "the renewed kz login was overwritten with the dead one")
@@ -590,7 +591,9 @@ class SwitchTests(SwapTestCase):
         self.sleep_hook = kz_session
         error = self.failed_switch(reason="wall", at_wall=True)
         self.assertFalse(error.retry)
-        self.assertIn("previous login and identity are back in place", str(error))
+        self.assertEqual(str(error), "the new identity did not stay in .claude.json; a newer login of the account "
+                                     "signed in before is kept instead of the previous one, and the previous "
+                                     "identity is back")
         self.assertSame(self.live(), {"claudeAiOauth": renewed, "mcpOAuth": MCP},
                         "the renewed kz login was overwritten with the dead one")
         self.assertSame(self.parked(KZ)["claudeAiOauth"], renewed, "parked kz does not hold the renewed login")
@@ -603,9 +606,10 @@ class SwitchTests(SwapTestCase):
         self.live_write_fails_after(renewed, kz_park_fails=True)
         error = self.failed_switch()
         self.assertFalse(error.retry)
-        self.assertIn("previous login is back in place", str(error))
-        self.assertIn("could not be parked", str(error))
-        self.assertNotIn("restoring", str(error))
+        self.assertEqual(str(error), "Claude Code's keychain item could not be written; a newer login of the "
+                                     "account signed in before is kept instead of the previous one; the newer "
+                                     "login kept in place could not be parked: the watcher parks it while that "
+                                     "account is in use")
         self.assertNotIn(SECRET, failure_text(error))
         self.assertSame(self.live(), {"claudeAiOauth": renewed, "mcpOAuth": MCP},
                         "the renewed kz login was overwritten with the dead one")
@@ -852,23 +856,70 @@ class WriteLiveTests(SwapTestCase):
                 self.assertUnchanged(before)
                 self.assertNoKeychainWrites()
 
-    def test_a_failed_write_of_a_login_of_the_same_account_restores_as_before(self):
-        # `acct login` writes a fresh login of the account signed in. A third login of that account
-        # found by the restore belongs to the account written: it is parked (`_keep_renewed`) and the
-        # previous login goes back, as before; it is not treated as a renewal of the account left.
-        fresh, renewed = login(KZ, "kz-fresh"), login(KZ, "kz-renewed")
+    # --- `acct login` writes a fresh login of the account signed in, and that write fails (ruling R32)
 
+    def failed_login_write(self, third=None, park_fails=False):
+        """`write_live` of a fresh kz login over kz; its live write fails, and by then the live item holds
+        `third` (None: nothing changed it). With `park_fails`, every write of kz's parked item fails.
+        Returns the SwapError."""
         def hook(service, account, n):
             if (service, account, n) == (LIVE_SERVICE, USER, 1):
-                self.kc.items[LIVE]["claudeAiOauth"] = renewed
+                if third is not None:
+                    self.kc.items[LIVE]["claudeAiOauth"] = third
+                raise KeychainError("writing keychain service %r failed (simulated)" % service)
+            if park_fails and (service, account) == (PARK_SERVICE, KZ):
                 raise KeychainError("writing keychain service %r failed (simulated)" % service)
         self.kc.before_write = hook
         with self.assertRaises(SwapError) as caught:
-            swap.write_live(self.p, self.kc, fresh, KZ_ID, sleep=self.sleep)
+            swap.write_live(self.p, self.kc, login(KZ, "kz-fresh"), KZ_ID, sleep=self.sleep)
         self.assertFalse(caught.exception.retry)
-        self.assertSame(self.parked(KZ)["claudeAiOauth"], renewed, "the third kz login was not parked")
+        self.assertNotIn(SECRET, failure_text(caught.exception))
+        return caught.exception
+
+    def test_a_failed_write_of_a_fresh_login_keeps_a_newer_login_of_the_account_live_and_parks_it_once(self):
+        # A kz session renewed the login meanwhile: whichever login it renewed, the third one is the
+        # newest valid kz login; writing the previous one back could leave every copy of kz dead.
+        renewed = login(KZ, "kz-renewed")
+        error = self.failed_login_write(third=renewed)
+        self.assertSame(self.live(), {"claudeAiOauth": renewed, "mcpOAuth": MCP},
+                        "the newer kz login was overwritten with the previous one")
+        self.assertSame(self.parked(KZ)["claudeAiOauth"], renewed, "parked kz does not hold the newer login")
+        self.assertEqual(self.parked(KZ)["oauthAccount"], KZ_ID)
+        self.assertEqual(self.kc.writes(), [LIVE, (PARK_SERVICE, KZ)])             # parked once, no write back
+        self.assertEqual(str(error), "Claude Code's keychain item could not be written; a newer login of the "
+                                     "account signed in before is kept instead of the previous one")
+
+    def test_a_failed_write_of_a_fresh_login_puts_the_previous_one_back_when_nothing_changed_it(self):
+        parked_before = copy.deepcopy(self.parked(KZ))
+        error = self.failed_login_write()
+        self.assertEqual(str(error), "Claude Code's keychain item could not be written; the previous login is "
+                                     "back in place")
         self.assertSame(self.live(), {"claudeAiOauth": self.kz_login, "mcpOAuth": MCP}, "live not restored")
-        self.assertEqual(self.kc.writes(), [LIVE, (PARK_SERVICE, KZ), LIVE])
+        self.assertSame(self.parked(KZ), parked_before, "the parked kz copy changed")
+        self.assertEqual(self.kc.writes(), [LIVE, LIVE])
+
+    def test_a_newer_login_of_the_account_that_cannot_be_parked_is_said_and_stays_live(self):
+        renewed = login(KZ, "kz-renewed")
+        parked_before = copy.deepcopy(self.parked(KZ))
+        error = self.failed_login_write(third=renewed, park_fails=True)
+        self.assertSame(self.live(), {"claudeAiOauth": renewed, "mcpOAuth": MCP},
+                        "the newer kz login was overwritten with the previous one")
+        self.assertSame(self.parked(KZ), parked_before, "the parked kz copy changed")
+        self.assertEqual(self.kc.writes(), [LIVE, (PARK_SERVICE, KZ)])
+        self.assertEqual(str(error), "Claude Code's keychain item could not be written; a newer login of the "
+                                     "account signed in before is kept instead of the previous one; the newer "
+                                     "login kept in place could not be parked: the watcher parks it while that "
+                                     "account is in use")
+
+    def test_a_fresh_login_that_was_written_but_did_not_read_back_is_kept_live_and_parked(self):
+        fresh = login(KZ, "kz-fresh")
+        self.kc.corrupt_next_write = True                       # stored, but the read-back differs
+        with self.assertRaises(SwapError) as caught:
+            swap.write_live(self.p, self.kc, fresh, KZ_ID, sleep=self.sleep)
+        self.assertSame(self.live()["claudeAiOauth"], fresh, "the fresh kz login was overwritten")
+        self.assertSame(self.parked(KZ)["claudeAiOauth"], fresh, "parked kz does not hold the fresh login")
+        self.assertEqual(self.kc.writes(), [LIVE, (PARK_SERVICE, KZ)])
+        self.assertIn("a newer login of the account signed in before is kept", str(caught.exception))
 
     def test_write_live_refuses_overflow_item(self):
         self.kc.items[LIVE]["keychainOverflow"] = {"sections": 2}

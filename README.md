@@ -69,9 +69,10 @@ Inside Claude Code the skills `/usage` (shows `acct usage`) and `/acct <argument
 
 ### From inside a Claude pane
 
-Type `! acct` in Claude Code's prompt (cmux). It runs on your Mac and makes no model request, so it works
-at a limit too. It opens the picker in a split below that pane; `Esc` closes the split. Outside cmux it
-prints the status instead.
+Type `! acct` in Claude Code's prompt (cmux). The command itself runs on your Mac before anything is sent
+to the model, so it works at a limit too (Claude Code may then try to comment on the output; at a limit
+that comment just fails). It opens the picker in a split below that pane; `Esc` closes the split. Outside
+cmux it prints the status instead.
 
 ## The status bar
 
